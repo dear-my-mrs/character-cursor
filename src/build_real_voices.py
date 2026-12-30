@@ -8,7 +8,7 @@ import imageio_ffmpeg
 import numpy as np
 
 SCRATCH = r"C:\Users\허희진\.gemini\antigravity\brain\495fa7e1-7ed4-4c8c-a444-b36a59f081ee\scratch"
-RAW_DIR = os.path.join(SCRATCH, "raw_audio")
+RAW_DIR = os.path.join(SCRATCH, "vocal_only")
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
 SR = 22050
 
@@ -101,7 +101,7 @@ def main():
     gap = np.zeros(int(0.35 * SR), dtype=np.int16)
 
     for key, fname, t0, t1, rms, label in CLIPS:
-        src = os.path.join(RAW_DIR, fname)
+        src = os.path.join(RAW_DIR, os.path.splitext(fname)[0] + ".wav")
         pcm = extract_pcm(src, t0, t1, rms)
         wav_bytes = pcm_to_wav_bytes(pcm)
         entries.append((key, wav_bytes))
