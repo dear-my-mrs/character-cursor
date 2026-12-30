@@ -4,7 +4,7 @@
 
 ---
 
-## 📥 바로 다운로드 (`v1.0.3` 최신 버전)
+## 📥 바로 다운로드 (`v1.0.4` 최신 버전)
 
 - **[📦 CharacterCursor-Windows.zip 다운로드 (약 3.9MB)](https://github.com/dear-my-mrs/character-cursor/releases/latest/download/CharacterCursor-Windows.zip)**
 
