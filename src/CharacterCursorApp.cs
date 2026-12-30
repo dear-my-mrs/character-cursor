@@ -28,8 +28,8 @@ using MeowCursor;
 
 [assembly: AssemblyTitle("Character Cursor")]
 [assembly: AssemblyProduct("Character Cursor (Kuromi & My Melody Edition)")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.0.1.0")]
+[assembly: AssemblyFileVersion("1.0.1.0")]
 
 namespace MeowCursorHig
 {
@@ -86,7 +86,7 @@ namespace MeowCursorHig
     internal sealed class HigPrefs
     {
         public const string DefaultRepo = "dear-my-mrs/character-cursor";
-        public const string CurrentVersion = "1.0.0";
+        public const string CurrentVersion = "1.0.1";
 
         public bool Korean = true;
         public bool Dark = false;
@@ -1167,6 +1167,36 @@ namespace MeowCursorHig
     {
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        [DllImport("user32.dll", CharSet = CharSet.Auto)]
+        private static extern IntPtr LoadCursor(IntPtr hInstance, IntPtr lpCursorName);
+
+        [DllImport("user32.dll", EntryPoint = "SetClassLongPtrW")]
+        private static extern IntPtr SetClassLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
+
+        public static void EnsureOverlayClassCursor(Overlay ov)
+        {
+            if (ov == null) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    for (int i = 0; i < 100; i++)
+                    {
+                        IntPtr hw = ov.CatWindow;
+                        if (hw != IntPtr.Zero)
+                        {
+                            IntPtr arrow = LoadCursor(IntPtr.Zero, (IntPtr)32512); // IDC_ARROW
+                            if (arrow != IntPtr.Zero)
+                                SetClassLongPtr64(hw, -12, arrow); // GCLP_HCURSOR
+                            break;
+                        }
+                        Thread.Sleep(15);
+                    }
+                }
+                catch { }
+            });
+        }
 
         public static void ApplyWin11Chrome(IntPtr hwnd, bool dark)
         {
@@ -2379,6 +2409,7 @@ namespace MeowCursorHig
 
                 SetupTray(app);
                 overlay.Start();
+                NativeDwm.EnsureOverlayClassCursor(overlay);
 
                 CheckForUpdates(app, false);
 
