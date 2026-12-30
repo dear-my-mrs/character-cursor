@@ -27,8 +27,8 @@ using MeowCursor;
 
 [assembly: AssemblyTitle("Character Cursor")]
 [assembly: AssemblyProduct("Character Cursor (Kuromi & My Melody Edition)")]
-[assembly: AssemblyVersion("1.0.3.0")]
-[assembly: AssemblyFileVersion("1.0.3.0")]
+[assembly: AssemblyVersion("1.0.4.0")]
+[assembly: AssemblyFileVersion("1.0.4.0")]
 
 namespace MeowCursorHig
 {
@@ -56,7 +56,7 @@ namespace MeowCursorHig
     internal sealed class HigPrefs
     {
         public const string DefaultRepo = "dear-my-mrs/character-cursor";
-        public const string CurrentVersion = "1.0.3";
+        public const string CurrentVersion = "1.0.4";
 
         public bool Korean = true;
         public bool Dark = false;
@@ -2139,9 +2139,14 @@ namespace MeowCursorHig
             }
 
             bool trayOnly = Array.IndexOf(args, "--tray") >= 0;
+
+            // Automatically shut down any stale older CharacterCursor / TheThingCursor background tray instance
+            // so launching an updated CharacterCursor.exe ALWAYS starts fresh with a live overlay!
+            StopStaleInstances();
+
             bool createdNew;
-            using (var showEvt = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\CharacterCursor.Show"))
-            using (var mutex = new Mutex(true, @"Local\CharacterCursor.One", out createdNew))
+            using (var showEvt = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\CharacterCursor.Show." + HigPrefs.CurrentVersion))
+            using (var mutex = new Mutex(true, @"Local\CharacterCursor.One." + HigPrefs.CurrentVersion, out createdNew))
             {
                 if (!createdNew)
                 {
@@ -2423,16 +2428,116 @@ namespace MeowCursorHig
             }
         }
 
+        private static void StopStaleInstances()
+        {
+            try
+            {
+                int myPid = Process.GetCurrentProcess().Id;
+                string myVer = HigPrefs.CurrentVersion + ".0";
+                foreach (string pname in new[] { "CharacterCursor", "TheThingCursor" })
+                {
+                    foreach (Process p in Process.GetProcessesByName(pname))
+                    {
+                        try
+                        {
+                            if (p.Id == myPid) continue;
+                            bool isOld = (pname == "TheThingCursor");
+                            if (!isOld)
+                            {
+                                string pVer = "";
+                                try { pVer = p.MainModule.FileVersionInfo.FileVersion ?? ""; } catch { }
+                                string pPath = "";
+                                try { pPath = p.MainModule.FileName ?? ""; } catch { }
+                                if (pVer != myVer || pPath.IndexOf("\\이전\\", StringComparison.OrdinalIgnoreCase) >= 0)
+                                    isOld = true;
+                            }
+                            if (isOld)
+                            {
+                                try { p.Kill(); p.WaitForExit(1500); } catch { }
+                            }
+                        }
+                        finally
+                        {
+                            p.Dispose();
+                        }
+                    }
+                }
+            }
+            catch { }
+        }
+
+        private static void RenderMotionAuditSheet(Studio st, Body b, Coat coat, string outPath)
+        {
+            string[][] specs = new[]
+            {
+                new[] { "idle",     "-90", "0.25", "1. 기본 대기 (옆면 -90° 꼬리 밀착)" },
+                new[] { "idle",     "180", "0.25", "2. 기본 대기 (뒷면 180° 꼬리 뿌리)" },
+                new[] { "sit_loop", "-75", "0.35", "3. 앉아 있기 (옆면 -75° 발·꼬리)" },
+                new[] { "walk",     "-40", "0.25", "4. 산책 (걸음 보폭)" },
+                new[] { "run",      "-65", "0.30", "5. 달리기 (질주 모션)" },
+                new[] { "please",   "0",   "0.50", "6. 양손 애교 포즈 (정면)" },
+                new[] { "dance",    "15",  "0.35", "7. 신나는 댄스" },
+                new[] { "lie_loop", "-75", "0.40", "8. 엎드리기 (바닥 접지·꼬리)" },
+                new[] { "sleep",    "-45", "0.50", "9. 잠자기" },
+                new[] { "loaf",     "-40", "0.40", "10. 식빵 자세" },
+                new[] { "roll",     "-35", "0.45", "11. 데구르르 구르기" },
+                new[] { "leap",     "-55", "0.45", "12. 폴짝 뛰기 (점프)" }
+            };
+
+            int cols = 4, rows = 3;
+            int cellW = 320, cellH = 310;
+            using (var sheet = new System.Drawing.Bitmap(cellW * cols, cellH * rows, System.Drawing.Imaging.PixelFormat.Format32bppPArgb))
+            using (var g = System.Drawing.Graphics.FromImage(sheet))
+            {
+                g.Clear(System.Drawing.Color.FromArgb(242, 241, 247));
+                g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+                using (var font = new System.Drawing.Font("Malgun Gothic", 10.5f, System.Drawing.FontStyle.Bold))
+                using (var brush = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(36, 32, 44)))
+                using (var cardBr = new System.Drawing.SolidBrush(System.Drawing.Color.White))
+                using (var floorBr = new System.Drawing.SolidBrush(System.Drawing.Color.FromArgb(224, 222, 234)))
+                using (var borderPen = new System.Drawing.Pen(System.Drawing.Color.FromArgb(218, 216, 226), 1f))
+                {
+                    for (int i = 0; i < specs.Length; i++)
+                    {
+                        int col = i % cols, row = i / cols;
+                        int ox = col * cellW + 8, oy = row * cellH + 8;
+                        int cw = cellW - 16, ch = cellH - 16;
+                        g.FillRectangle(cardBr, ox, oy, cw, ch);
+                        g.DrawRectangle(borderPen, ox, oy, cw, ch);
+
+                        string cname = specs[i][0];
+                        if (!b.Clips.ContainsKey(cname)) cname = "idle";
+                        double angDeg = double.Parse(specs[i][1], CultureInfo.InvariantCulture);
+                        double frac = double.Parse(specs[i][2], CultureInfo.InvariantCulture);
+                        double angRad = angDeg * Math.PI / 180.0;
+
+                        int gy = oy + (int)(ch * 0.80);
+                        g.FillEllipse(floorBr, ox + cw / 2 - 95, gy - 22, 190, 48);
+
+                        var m = new Motion(b);
+                        double frameT = Math.Max(0.0, (b.Clips[cname].Frames - 1) * frac);
+                        for (int k = 0; k < 32; k++) m.Preview(0.04, cname, frameT, angRad, 0);
+                        var drawn = st.Draw(m, coat, 195f, 0, 0, false, true);
+                        g.DrawImageUnscaled(drawn, ox + cw / 2 - st.AX, gy - st.AY);
+                        g.DrawString(specs[i][3], font, brush, ox + 10, oy + 10);
+                    }
+                }
+                sheet.Save(outPath, System.Drawing.Imaging.ImageFormat.Png);
+            }
+        }
+
         private static int RenderVerificationShots(string outDir)
         {
             Directory.CreateDirectory(outDir);
-            var s = new Settings { Character = "kuromi", Laser = false, Sound = true, Toys = true };
+            var s = new Settings { Character = "kuromi", Laser = false, HideFullscreen = false, Sound = true, Toys = true };
             var p = new HigPrefs { Korean = true, Dark = false };
             var bodies = LoadAllBodies();
 
             using (var st = new Studio(bodies["kuromi"]))
             {
                 RenderToyShowcaseSheet(st, bodies["kuromi"], bodies["mymelody"], System.IO.Path.Combine(outDir, "00_custom_toys_sheet.png"));
+                RenderMotionAuditSheet(st, bodies["kuromi"], CharacterInfo.Find("kuromi").FixedCoat, System.IO.Path.Combine(outDir, "00_kuromi_motion_audit.png"));
+                RenderMotionAuditSheet(st, bodies["mymelody"], CharacterInfo.Find("mymelody").FixedCoat, System.IO.Path.Combine(outDir, "00_mymelody_motion_audit.png"));
             }
 
             var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
