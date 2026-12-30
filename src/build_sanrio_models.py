@@ -337,17 +337,60 @@ def add_face_stroke(mb, pts_xz, half_widths, mat_id, bone_name, head_center, hea
     )
 
 
+def shift_upper_body_down(mb, bones, invs, clips, dz=-0.074, skip_bones=('leg.L', 'leg.R')):
+    """
+    Uniformly shifts all existing upper-body mesh vertices AND all non-leg bone world pivots by dz.
+    Preserves (vertex - pivot) == const for every upper bone (including eyes_* and mouth_*),
+    guaranteeing zero facial/pose drift while shortening exposed leg height underneath!
+    """
+    mb.verts = [
+        (v[0], v[1], v[2] + dz, v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12])
+        for v in mb.verts
+    ]
+    for bi, bname in enumerate(bones):
+        if bname in skip_bones:
+            continue
+        inv = np.asarray(invs[bi], dtype=np.float64).reshape(3, 4)
+        R_T = inv[:, :3]
+        old_pivot = -(R_T.T @ inv[:, 3])
+        new_p = old_pivot + np.array([0.0, 0.0, dz], dtype=np.float64)
+        new_inv_t = -(R_T @ new_p)
+        invs[bi] = tuple(float(x) for x in np.column_stack([R_T, new_inv_t]).reshape(12))
+        for cl in clips:
+            cl['data'][:, bi, 2] += np.float32(dz)
+
+
+def add_short_sanrio_legs(mb, leg_mat):
+    """
+    Short, stubby, cute Sanrio figure legs/feet (56% shorter than before) with a clean center gap!
+    """
+    for side, bname in [(+1.0, 'leg.L'), (-1.0, 'leg.R')]:
+        leg_pts = [
+            (side * 0.064,  0.002, 0.084),
+            (side * 0.065, -0.003, 0.056),
+            (side * 0.066, -0.008, 0.030),
+            (side * 0.066, -0.011, 0.014),
+        ]
+        leg_rads = [
+            (0.043, 0.045),
+            (0.042, 0.045),
+            (0.040, 0.045),
+            (0.032, 0.037),
+        ]
+        def leg_w(p, u, s, bn=bname):
+            wh = max(0.0, (0.30 - s) / 0.30) * 0.40
+            return {bn: 1.0 - wh, 'hips': wh}
+        mb.add_swept_tube(leg_pts, leg_rads, leg_mat, leg_w, nu=22, cap_start=True, cap_end=True, shaded=True)
+
+
 def add_slim_sanrio_body(mb, body_mat, leg_arm_mat=None):
     """
-    Petite, slim 2.2-head Sanrio figure body!
-    - Trim A-line torso (rx max ~0.154 = ~46% of head width, instead of fat 0.300 snowball)
-    - Torso bottom at Z=0.132 so cute separate Sanrio doll legs (Z=0.000..0.155 at X=±0.068) stand clearly underneath!
-    - Dainty tapered little arms at slim shoulders (X=±0.142, Z=0.372).
+    Petite, slim Sanrio figure upper torso & dainty arms (legs are added after upper-body Z-lowering).
     """
     if leg_arm_mat is None:
         leg_arm_mat = body_mat
 
-    # 1. Slim petite Sanrio doll torso (Z = 0.132 .. 0.435)
+    # 1. Slim petite Sanrio doll torso (pre-shift Z = 0.132 .. 0.435 -> post-shift Z = 0.058 .. 0.361)
     nz = 26
     nu = 38
     zs = np.linspace(0.132, 0.435, nz)
@@ -356,14 +399,12 @@ def add_slim_sanrio_body(mb, body_mat, leg_arm_mat=None):
     N = np.zeros((nu, nz, 3), dtype=np.float64)
 
     def torso_profile(t):
-        # t in [0, 1]: Z=0.132 (rounded pelvis above legs) -> Z=0.22 (trim hip rx=0.154) -> Z=0.435 (slim neck rx=0.102)
         if t < 0.22:
             s = math.sin((t / 0.22) * 0.5 * math.pi)
             rx = 0.154 * max(0.03, s)
             ry = 0.136 * max(0.03, s)
         else:
             u = (t - 0.22) / 0.78
-            # Clean gentle A-line taper from trim hip (0.154) up to dainty neck (0.102)
             taper = 1.0 - 0.34 * (u ** 1.18)
             rx = 0.154 * taper
             ry = 0.136 * taper
@@ -394,40 +435,19 @@ def add_slim_sanrio_body(mb, body_mat, leg_arm_mat=None):
 
     mb.add_grid(P, N, body_mat, torso_weights, shaded=True, wrap_u=True)
 
-    # 2. Cute distinct Sanrio legs with a clean visible gap between left & right (X = ±0.068, Z = 0.000 .. 0.158)
-    for side, bname in [(+1.0, 'leg.L'), (-1.0, 'leg.R')]:
-        leg_pts = [
-            (side * 0.068,  0.004, 0.156),
-            (side * 0.069,  0.000, 0.110),
-            (side * 0.070, -0.006, 0.064),
-            (side * 0.070, -0.012, 0.026),
-            (side * 0.070, -0.014, 0.006),
-        ]
-        leg_rads = [
-            (0.043, 0.044),
-            (0.042, 0.044),
-            (0.041, 0.045),
-            (0.040, 0.046),
-            (0.030, 0.035),
-        ]
-        def leg_w(p, u, s, bn=bname):
-            wh = max(0.0, (0.28 - s) / 0.28) * 0.42
-            return {bn: 1.0 - wh, 'hips': wh}
-        mb.add_swept_tube(leg_pts, leg_rads, leg_arm_mat, leg_w, nu=22, cap_start=True, cap_end=True, shaded=True)
-
-    # 3. Dainty slender Sanrio paws/arms attached at slim shoulders (±0.142, -0.012, 0.372)
+    # 2. Dainty slender Sanrio paws/arms attached at slim shoulders (±0.142, -0.012, 0.372)
     for side, bname in [(+1.0, 'arm.L'), (-1.0, 'arm.R')]:
         arm_pts = [
             (side * 0.128, -0.008, 0.372),
-            (side * 0.164, -0.018, 0.344),
-            (side * 0.198, -0.028, 0.306),
-            (side * 0.226, -0.038, 0.268),
+            (side * 0.162, -0.018, 0.346),
+            (side * 0.194, -0.028, 0.312),
+            (side * 0.218, -0.036, 0.278),
         ]
         arm_rads = [
             (0.036, 0.035),
             (0.038, 0.037),
-            (0.038, 0.037),
-            (0.033, 0.032),
+            (0.037, 0.036),
+            (0.032, 0.031),
         ]
         def arm_w(p, u, s, bn=bname):
             wc = max(0.0, (0.28 - s) / 0.28) * 0.40
@@ -921,9 +941,7 @@ def build_kuromi():
                 'seconds': uc['seconds'], 'frames': uc['frames'], 'fps': uc['fps'], 'data': nd
             })
 
-    # Retarget limbs, ears, and tail pivots cleanly to our slim Sanrio doll body!
-    retarget_bone_pivot(bones, invs, out_clips, 'leg.L', (+0.068, 0.000, 0.148), motion_scale=0.72)
-    retarget_bone_pivot(bones, invs, out_clips, 'leg.R', (-0.068, 0.000, 0.148), motion_scale=0.72)
+    # Retarget limbs, ears, and tail pivots cleanly, then lower upper body onto short cute Sanrio legs!
     retarget_bone_pivot(bones, invs, out_clips, 'arm.L', (+0.142, -0.012, 0.372), motion_scale=0.70)
     retarget_bone_pivot(bones, invs, out_clips, 'arm.R', (-0.142, -0.012, 0.372), motion_scale=0.70)
     retarget_bone_pivot(bones, invs, out_clips, 'ear.L', (+0.168, +0.012, 0.785), motion_scale=0.88)
@@ -931,6 +949,11 @@ def build_kuromi():
     retarget_bone_pivot(bones, invs, out_clips, 'tail1', (0.000, +0.130, 0.192), motion_scale=0.80)
     retarget_bone_pivot(bones, invs, out_clips, 'tail2', (+0.068, +0.258, 0.244), motion_scale=0.80)
     retarget_bone_pivot(bones, invs, out_clips, 'tail3', (+0.136, +0.334, 0.336), motion_scale=0.80)
+
+    shift_upper_body_down(mb, bones, invs, out_clips, dz=-0.074)
+    add_short_sanrio_legs(mb, leg_mat=M_WHITE)
+    retarget_bone_pivot(bones, invs, out_clips, 'leg.L', (+0.064, 0.000, 0.078), motion_scale=0.46)
+    retarget_bone_pivot(bones, invs, out_clips, 'leg.R', (-0.064, 0.000, 0.078), motion_scale=0.46)
 
     write_cat3_bin(os.path.join(SCRATCH, 'kuromi3d.bin'), bones, invs, mb, out_clips)
 
@@ -1175,8 +1198,6 @@ def build_mymelody():
                 'seconds': mc['seconds'], 'frames': mc['frames'], 'fps': mc['fps'], 'data': nd
             })
 
-    retarget_bone_pivot(bones, invs, out_clips, 'leg.L', (+0.068, 0.000, 0.148), motion_scale=0.72)
-    retarget_bone_pivot(bones, invs, out_clips, 'leg.R', (-0.068, 0.000, 0.148), motion_scale=0.72)
     retarget_bone_pivot(bones, invs, out_clips, 'arm.L', (+0.142, -0.012, 0.372), motion_scale=0.70)
     retarget_bone_pivot(bones, invs, out_clips, 'arm.R', (-0.142, -0.012, 0.372), motion_scale=0.70)
     retarget_bone_pivot(bones, invs, out_clips, 'tail1', (0.000, +0.165, 0.195), motion_scale=0.80)
@@ -1184,6 +1205,11 @@ def build_mymelody():
     retarget_bone_pivot(bones, invs, out_clips, 'ear.L2', (+0.138, +0.015, 0.990), motion_scale=0.90)
     retarget_bone_pivot(bones, invs, out_clips, 'ear.R', (-0.118, +0.012, 0.805), motion_scale=0.90)
     retarget_bone_pivot(bones, invs, out_clips, 'ear.R2', (-0.138, +0.015, 0.990), motion_scale=0.90)
+
+    shift_upper_body_down(mb, bones, invs, out_clips, dz=-0.074)
+    add_short_sanrio_legs(mb, leg_mat=M_WHITE)
+    retarget_bone_pivot(bones, invs, out_clips, 'leg.L', (+0.064, 0.000, 0.078), motion_scale=0.46)
+    retarget_bone_pivot(bones, invs, out_clips, 'leg.R', (-0.064, 0.000, 0.078), motion_scale=0.46)
 
     write_cat3_bin(os.path.join(SCRATCH, 'mymelody3d.bin'), bones, invs, mb, out_clips)
 
