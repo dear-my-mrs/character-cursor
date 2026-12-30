@@ -28,8 +28,8 @@ using MeowCursor;
 
 [assembly: AssemblyTitle("Character Cursor")]
 [assembly: AssemblyProduct("Character Cursor (Kuromi & My Melody Edition)")]
-[assembly: AssemblyVersion("1.0.1.0")]
-[assembly: AssemblyFileVersion("1.0.1.0")]
+[assembly: AssemblyVersion("1.0.2.0")]
+[assembly: AssemblyFileVersion("1.0.2.0")]
 
 namespace MeowCursorHig
 {
@@ -86,10 +86,11 @@ namespace MeowCursorHig
     internal sealed class HigPrefs
     {
         public const string DefaultRepo = "dear-my-mrs/character-cursor";
-        public const string CurrentVersion = "1.0.1";
+        public const string CurrentVersion = "1.0.2";
 
         public bool Korean = true;
         public bool Dark = false;
+        public bool FullscreenFixMigrated = false;
         public string Repo = DefaultRepo;
         public string LatestTag = "";
         public string LatestUrl = "";
@@ -136,6 +137,7 @@ namespace MeowCursorHig
                         bool b;
                         if (k == "korean" && bool.TryParse(v, out b)) p.Korean = b;
                         else if (k == "dark" && bool.TryParse(v, out b)) p.Dark = b;
+                        else if (k == "fullscreen_fix_migrated" && bool.TryParse(v, out b)) p.FullscreenFixMigrated = b;
                         else if (k == "repo" && !string.IsNullOrWhiteSpace(v)) p.Repo = v;
                     }
                 }
@@ -150,7 +152,7 @@ namespace MeowCursorHig
             {
                 string fp = PrefsPath;
                 Directory.CreateDirectory(System.IO.Path.GetDirectoryName(fp));
-                string content = "korean=" + Korean + "\r\ndark=" + Dark + "\r\nrepo=" + Repo + "\r\n";
+                string content = "korean=" + Korean + "\r\ndark=" + Dark + "\r\nfullscreen_fix_migrated=" + FullscreenFixMigrated + "\r\nrepo=" + Repo + "\r\n";
                 File.WriteAllText(fp, content);
             }
             catch { }
@@ -2342,21 +2344,36 @@ namespace MeowCursorHig
 
                 if (firstRun)
                 {
-                    // Default to Kuromi, sound enabled, and ALWAYS keep user's original mouse cursor
+                    // Default to Kuromi, sound enabled, keep original cursor, and NEVER hide when clicking maximized apps
                     settings.Character = "kuromi";
                     settings.Laser = false;
+                    settings.HideFullscreen = false;
                     settings.Sound = true;
                     settings.Toys = true;
+                    prefs.FullscreenFixMigrated = true;
                     settings.Save(path);
                     prefs.Save();
                 }
                 else
                 {
+                    bool saveSettings = false;
                     if (settings.Character != "kuromi" && settings.Character != "mymelody")
                     {
                         settings.Character = "kuromi";
-                        settings.Save(path);
+                        saveSettings = true;
                     }
+                    if (!prefs.FullscreenFixMigrated)
+                    {
+                        // Turn off HideFullscreen which caused character to vanish when clicking Antigravity/Discord/Browser
+                        prefs.FullscreenFixMigrated = true;
+                        prefs.Save();
+                        if (settings.HideFullscreen)
+                        {
+                            settings.HideFullscreen = false;
+                            saveSettings = true;
+                        }
+                    }
+                    if (saveSettings) settings.Save(path);
                     if (settings.Laser)
                     {
                         MeowCursor.Pointer.Restore();
