@@ -5,7 +5,6 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
-using System.IO.Compression;
 using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
@@ -28,22 +27,19 @@ using MeowCursor;
 
 [assembly: AssemblyTitle("Character Cursor")]
 [assembly: AssemblyProduct("Character Cursor (Kuromi & My Melody Edition)")]
-[assembly: AssemblyVersion("1.0.2.0")]
-[assembly: AssemblyFileVersion("1.0.2.0")]
+[assembly: AssemblyVersion("1.0.3.0")]
+[assembly: AssemblyFileVersion("1.0.3.0")]
 
 namespace MeowCursorHig
 {
     internal static class HigBoot
     {
-        private static Assembly coreAsm;
-
         [STAThread]
         public static int Main(string[] args)
         {
-            AppDomain.CurrentDomain.AssemblyResolve += ResolveCore;
             try
             {
-                return CallRun(args);
+                return HigProgram.Run(args);
             }
             catch (Exception ex)
             {
@@ -55,38 +51,12 @@ namespace MeowCursorHig
                 return 1;
             }
         }
-
-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        private static int CallRun(string[] args)
-        {
-            return HigProgram.Run(args);
-        }
-
-        private static Assembly ResolveCore(object sender, ResolveEventArgs e)
-        {
-            if (e.Name != null && (e.Name.StartsWith("MeowCursorCore") || e.Name.StartsWith("TheThingCursor")))
-            {
-                if (coreAsm != null) return coreAsm;
-                using (Stream gz = Assembly.GetExecutingAssembly().GetManifestResourceStream("MeowCore.dll.gz"))
-                using (var decomp = new GZipStream(gz, CompressionMode.Decompress))
-                using (var ms = new MemoryStream(18010000))
-                {
-                    byte[] tmp = new byte[65536];
-                    int n;
-                    while ((n = decomp.Read(tmp, 0, tmp.Length)) > 0)
-                        ms.Write(tmp, 0, n);
-                    coreAsm = Assembly.Load(ms.ToArray());
-                    return coreAsm;
-                }
-            }
-            return null;
-        }
     }
 
     internal sealed class HigPrefs
     {
         public const string DefaultRepo = "dear-my-mrs/character-cursor";
-        public const string CurrentVersion = "1.0.2";
+        public const string CurrentVersion = "1.0.3";
 
         public bool Korean = true;
         public bool Dark = false;
@@ -229,8 +199,8 @@ namespace MeowCursorHig
                             : htmlUrl;
                         prefs.LatestAssetName = assetName;
                         prefs.LatestAssetUrl = assetUrl;
-                        prefs.UpdateStateKo = "새 버전 v" + cleanVer + " 출시! '지금 업데이트'를 누르면 앱 안에서 자동 설치됩니다.";
-                        prefs.UpdateStateEn = "New version v" + cleanVer + " available! Click 'Update Now' to install automatically.";
+                        prefs.UpdateStateKo = "새 버전 v" + cleanVer + " 출시! '지금 업데이트'를 누르면 최신 ZIP 다운로드 페이지가 열립니다.";
+                        prefs.UpdateStateEn = "New version v" + cleanVer + " available! Click 'Update Now' to download the latest ZIP.";
                     }
                     else
                     {
@@ -252,184 +222,25 @@ namespace MeowCursorHig
             });
         }
 
-        public static void DownloadAndApplyAsync(HigPrefs prefs, Action onStateChanged, Action onReadyToQuit)
+        public static void OpenLatestDownload(HigPrefs prefs)
         {
-            if (prefs.IsUpdating) return;
-            if (string.IsNullOrEmpty(prefs.LatestAssetUrl))
-            {
-                if (!string.IsNullOrEmpty(prefs.LatestUrl))
-                    HigProgram.OpenUrl(prefs.LatestUrl);
-                else
-                    HigProgram.OpenUrl(prefs.RepoReleasesUrl);
-                return;
-            }
-
-            prefs.IsUpdating = true;
-            prefs.UpdateStateKo = "업데이트 다운로드 준비 중… 0%";
-            prefs.UpdateStateEn = "Preparing update download… 0%";
-            if (onStateChanged != null) onStateChanged();
-
-            ThreadPool.QueueUserWorkItem(_ =>
-            {
-                string curExe = Assembly.GetEntryAssembly().Location;
-                string newExe = curExe + ".new";
-                string tmpDownload = curExe + ".download";
-                try
-                {
-                    ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
-                    var req = (HttpWebRequest)WebRequest.Create(prefs.LatestAssetUrl);
-                    req.UserAgent = "CharacterCursor-Updater/" + HigPrefs.CurrentVersion;
-                    req.AllowAutoRedirect = true;
-                    req.Timeout = 20000;
-
-                    using (var resp = req.GetResponse())
-                    using (var net = resp.GetResponseStream())
-                    using (var fs = new FileStream(tmpDownload, FileMode.Create, FileAccess.Write, FileShare.None))
-                    {
-                        long total = resp.ContentLength;
-                        byte[] buf = new byte[65536];
-                        long readTotal = 0;
-                        int lastPct = -1;
-                        int n;
-                        while ((n = net.Read(buf, 0, buf.Length)) > 0)
-                        {
-                            fs.Write(buf, 0, n);
-                            readTotal += n;
-                            if (total > 0)
-                            {
-                                int pct = (int)Math.Min(99L, (readTotal * 100L) / total);
-                                if (pct != lastPct)
-                                {
-                                    lastPct = pct;
-                                    prefs.UpdateStateKo = "새 버전 다운로드 중… " + pct + "%";
-                                    prefs.UpdateStateEn = "Downloading update… " + pct + "%";
-                                    if (onStateChanged != null) onStateChanged();
-                                }
-                            }
-                        }
-                    }
-
-                    bool isZip = prefs.LatestAssetName != null &&
-                                 prefs.LatestAssetName.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
-                    if (isZip)
-                    {
-                        bool extracted = false;
-                        using (var fs = new FileStream(tmpDownload, FileMode.Open, FileAccess.Read))
-                        using (var za = new ZipArchive(fs, ZipArchiveMode.Read))
-                        {
-                            foreach (ZipArchiveEntry entry in za.Entries)
-                            {
-                                if (entry.FullName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
-                                {
-                                    using (Stream es = entry.Open())
-                                    using (var outFs = new FileStream(newExe, FileMode.Create, FileAccess.Write))
-                                    {
-                                        es.CopyTo(outFs);
-                                    }
-                                    extracted = true;
-                                    break;
-                                }
-                            }
-                        }
-                        try { File.Delete(tmpDownload); } catch { }
-                        if (!extracted) throw new InvalidDataException("ZIP inside release did not contain an .exe file.");
-                    }
-                    else
-                    {
-                        if (File.Exists(newExe)) File.Delete(newExe);
-                        File.Move(tmpDownload, newExe);
-                    }
-
-                    // PE header sanity check ('M','Z' and > 500 KB)
-                    var fi = new FileInfo(newExe);
-                    if (!fi.Exists || fi.Length < 500000)
-                        throw new InvalidDataException("Downloaded update binary is incomplete.");
-                    byte[] hdr = new byte[2];
-                    using (var checkFs = new FileStream(newExe, FileMode.Open, FileAccess.Read))
-                    {
-                        checkFs.Read(hdr, 0, 2);
-                    }
-                    if (hdr[0] != 0x4D || hdr[1] != 0x5A)
-                        throw new InvalidDataException("Downloaded file is not a valid Windows executable.");
-
-                    prefs.UpdateStateKo = "설치 및 재시작 중…";
-                    prefs.UpdateStateEn = "Installing and restarting…";
-                    if (onStateChanged != null) onStateChanged();
-
-                    // Spawn Unicode-safe hidden PowerShell self-replacer using Win32 EnvironmentVariables
-                    var psi = new ProcessStartInfo(
-                        "powershell.exe",
-                        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command \"" +
-                        "try { Wait-Process -Id ([int]$env:CC_PID) -Timeout 15 -ErrorAction SilentlyContinue } catch {}; " +
-                        "for ($i = 0; $i -lt 25; $i++) { try { Move-Item -LiteralPath $env:CC_NEW -Destination $env:CC_CUR -Force -ErrorAction Stop; break } catch { Start-Sleep -Milliseconds 250 } }; " +
-                        "Start-Process -FilePath $env:CC_CUR\"")
-                    {
-                        UseShellExecute = false,
-                        CreateNoWindow = true
-                    };
-                    psi.EnvironmentVariables["CC_PID"] = Process.GetCurrentProcess().Id.ToString(CultureInfo.InvariantCulture);
-                    psi.EnvironmentVariables["CC_CUR"] = curExe;
-                    psi.EnvironmentVariables["CC_NEW"] = newExe;
-                    Process.Start(psi);
-
-                    if (onReadyToQuit != null) onReadyToQuit();
-                }
-                catch
-                {
-                    try { if (File.Exists(tmpDownload)) File.Delete(tmpDownload); } catch { }
-                    try { if (File.Exists(newExe)) File.Delete(newExe); } catch { }
-                    prefs.IsUpdating = false;
-                    prefs.UpdateStateKo = "자동 다운로드에 실패했습니다. GitHub 페이지를 열어 직접 내려받을 수 있습니다.";
-                    prefs.UpdateStateEn = "Auto-update failed. Click GitHub to download manually.";
-                    if (onStateChanged != null) onStateChanged();
-                }
-            });
+            // Open official GitHub Release ZIP/page in user's browser instead of background EXE self-replacement
+            // (prevents Windows Defender TrojanDownloader / hidden-PowerShell heuristic false positives on unsigned apps)
+            if (!string.IsNullOrEmpty(prefs.LatestUrl))
+                HigProgram.OpenUrl(prefs.LatestUrl);
+            else
+                HigProgram.OpenUrl(prefs.RepoReleasesUrl);
         }
 
         private static void FindBestAsset(string json, out string bestName, out string bestUrl)
         {
             bestName = "";
             bestUrl = "";
-            string exeName = "", exeUrl = "";
-            string zipName = "", zipUrl = "";
-
-            int pos = 0;
-            while (true)
+            int idx = json.IndexOf("\"browser_download_url\"", StringComparison.Ordinal);
+            if (idx >= 0)
             {
-                int idx = json.IndexOf("\"browser_download_url\"", pos, StringComparison.Ordinal);
-                if (idx < 0) break;
-                string url = ExtractJsonStringAt(json, "browser_download_url", idx);
-                // Look slightly backward for asset "name"
-                int backStart = Math.Max(0, idx - 600);
-                string chunk = json.Substring(backStart, idx - backStart);
-                int namePos = chunk.LastIndexOf("\"name\"", StringComparison.Ordinal);
-                string name = (namePos >= 0) ? ExtractJsonStringAt(chunk, "name", namePos) : System.IO.Path.GetFileName(url);
-
-                if (!string.IsNullOrEmpty(url))
-                {
-                    if (url.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(exeUrl))
-                    {
-                        exeName = name;
-                        exeUrl = url;
-                    }
-                    else if (url.EndsWith(".zip", StringComparison.OrdinalIgnoreCase) && string.IsNullOrEmpty(zipUrl))
-                    {
-                        zipName = name;
-                        zipUrl = url;
-                    }
-                }
-                pos = idx + 22;
-            }
-
-            if (!string.IsNullOrEmpty(exeUrl))
-            {
-                bestName = exeName;
-                bestUrl = exeUrl;
-            }
-            else if (!string.IsNullOrEmpty(zipUrl))
-            {
-                bestName = zipName;
-                bestUrl = zipUrl;
+                bestUrl = ExtractJsonStringAt(json, "browser_download_url", idx);
+                bestName = System.IO.Path.GetFileName(bestUrl);
             }
         }
 
@@ -1996,9 +1807,10 @@ namespace MeowCursorHig
                         float sz = (kind == Toy.Box || kind == Toy.Cushion) ? 132f : 192f;
                         float drawY = (kind == Toy.Butterfly) ? 166f : 134f;
                         float drawU = (kind == Toy.Butterfly) ? 172f : sz;
-                        CustomToys.Draw(g, kind, 100f, drawY, drawU, 0.32, false, false);
+                        // Call through MeowCursor.Toys.Draw to exercise the live runtime hook on every build!
+                        Toys.Draw(g, kind, 100f, drawY, drawU, 0.32, false, false);
                         if (kind == Toy.Box)
-                            CustomToys.Draw(g, kind, 100f, drawY, drawU, 0.32, true, false);
+                            Toys.Draw(g, kind, 100f, drawY, drawU, 0.32, true, false);
                     }
                     img.Source = ToSource(bmp);
                 }
@@ -2458,29 +2270,7 @@ namespace MeowCursorHig
 
         private static void ApplyUpdateNow(Application app)
         {
-            HigGitHubUpdater.DownloadAndApplyAsync(
-                prefs,
-                () =>
-                {
-                    if (app != null)
-                    {
-                        app.Dispatcher.BeginInvoke(new Action(() =>
-                        {
-                            if (window != null) window.Texts();
-                        }));
-                    }
-                },
-                () =>
-                {
-                    if (app != null)
-                    {
-                        app.Dispatcher.BeginInvoke(new Action(() =>
-                        {
-                            quitting = true;
-                            app.Shutdown();
-                        }));
-                    }
-                });
+            HigGitHubUpdater.OpenLatestDownload(prefs);
         }
 
         private static void DispatchCompanionAction(string cmd)
