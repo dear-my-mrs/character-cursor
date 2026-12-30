@@ -3,6 +3,7 @@ import math
 import struct
 import zlib
 import numpy as np
+from sanrio_custom_motions import apply_sanrio_custom_clips
 
 SCRATCH = r'C:\Users\허희진\.gemini\antigravity\brain\495fa7e1-7ed4-4c8c-a444-b36a59f081ee\scratch'
 MODELS_DIR = os.path.join(SCRATCH, 'models')
@@ -42,23 +43,283 @@ def load_raw_cat3(name):
     return bones, invs, clips
 
 
-def retarget_bone_pivot(bones, invs, clips, bone_name, new_world_pivot, motion_scale=0.72):
+# ==============================================================================
+# QUATERNION & HIERARCHICAL FORWARD-KINEMATICS (FK) RETARGETING ENGINE
+# ==============================================================================
+def quat_to_mat_batch(q):
+    """q: (..., 4) in (x, y, z, w) -> (..., 3, 3)"""
+    q = np.asarray(q, dtype=np.float64)
+    n = np.linalg.norm(q, axis=-1, keepdims=True)
+    q = np.where(n > 1e-8, q / np.maximum(n, 1e-8), np.array([0.0, 0.0, 0.0, 1.0]))
+    x, y, z, w = q[..., 0], q[..., 1], q[..., 2], q[..., 3]
+    xx, yy, zz = x * x, y * y, z * z
+    xy, xz, yz = x * y, x * z, y * z
+    xw, yw, zw = x * w, y * w, z * w
+    R = np.empty(q.shape[:-1] + (3, 3), dtype=np.float64)
+    R[..., 0, 0] = 1.0 - 2.0 * (yy + zz)
+    R[..., 0, 1] = 2.0 * (xy - zw)
+    R[..., 0, 2] = 2.0 * (xz + yw)
+    R[..., 1, 0] = 2.0 * (xy + zw)
+    R[..., 1, 1] = 1.0 - 2.0 * (xx + zz)
+    R[..., 1, 2] = 2.0 * (yz - xw)
+    R[..., 2, 0] = 2.0 * (xz - yw)
+    R[..., 2, 1] = 2.0 * (yz + xw)
+    R[..., 2, 2] = 1.0 - 2.0 * (xx + yy)
+    return R
+
+
+def mat_to_quat_batch(R):
+    """R: (N, 3, 3) -> (N, 4) in (x, y, z, w), continuous sign"""
+    N = R.shape[0]
+    q = np.zeros((N, 4), dtype=np.float64)
+    tr = R[:, 0, 0] + R[:, 1, 1] + R[:, 2, 2]
+    for i in range(N):
+        m = R[i]
+        t = tr[i]
+        if t > 0.0:
+            s = math.sqrt(t + 1.0) * 2.0
+            qw = 0.25 * s
+            qx = (m[2, 1] - m[1, 2]) / s
+            qy = (m[0, 2] - m[2, 0]) / s
+            qz = (m[1, 0] - m[0, 1]) / s
+        elif (m[0, 0] > m[1, 1]) and (m[0, 0] > m[2, 2]):
+            s = math.sqrt(1.0 + m[0, 0] - m[1, 1] - m[2, 2]) * 2.0
+            qw = (m[2, 1] - m[1, 2]) / s
+            qx = 0.25 * s
+            qy = (m[0, 1] + m[1, 0]) / s
+            qz = (m[0, 2] + m[2, 0]) / s
+        elif m[1, 1] > m[2, 2]:
+            s = math.sqrt(1.0 + m[1, 1] - m[0, 0] - m[2, 2]) * 2.0
+            qw = (m[0, 2] - m[2, 0]) / s
+            qx = (m[0, 1] + m[1, 0]) / s
+            qy = 0.25 * s
+            qz = (m[1, 2] + m[2, 1]) / s
+        else:
+            s = math.sqrt(1.0 + m[2, 2] - m[0, 0] - m[1, 1]) * 2.0
+            qw = (m[1, 0] - m[0, 1]) / s
+            qx = (m[0, 2] + m[2, 0]) / s
+            qy = (m[1, 2] + m[2, 1]) / s
+            qz = 0.25 * s
+        v = np.array([qx, qy, qz, qw], dtype=np.float64)
+        v /= max(1e-8, np.linalg.norm(v))
+        if i > 0 and np.dot(v, q[i - 1]) < 0.0:
+            v = -v
+        q[i] = v
+    return q
+
+
+def damp_rot_batch(R_batch, alpha):
+    """SLERP from Identity to R_batch by factor alpha in [0, 1.2]."""
+    if abs(alpha - 1.0) < 1e-4:
+        return R_batch.copy()
+    q = mat_to_quat_batch(R_batch)  # (N, 4) xyzw
+    out_q = np.zeros_like(q)
+    for i in range(len(q)):
+        qx, qy, qz, qw = q[i]
+        if qw < 0.0:
+            qx, qy, qz, qw = -qx, -qy, -qz, -qw
+        qw_c = min(1.0, max(-1.0, qw))
+        half_ang = math.acos(qw_c)
+        sin_h = math.sin(half_ang)
+        if sin_h < 1e-6:
+            out_q[i] = np.array([0.0, 0.0, 0.0, 1.0])
+        else:
+            new_h = half_ang * alpha
+            ratio = math.sin(new_h) / sin_h
+            out_q[i] = np.array([qx * ratio, qy * ratio, qz * ratio, math.cos(new_h)])
+    return quat_to_mat_batch(out_q)
+
+
+def fk_retarget_all_clips(bones, src_invs, clips, new_pivots, parent_tree, rot_damping, mb):
     """
-    Shifts a bone's rest pivot in BOTH its 3x4 Inverse bind matrix AND all animation clip translations,
-    preserving Skin(idle) == Identity while rotating cleanly around the slimmed body joint!
+    True Hierarchical Forward-Kinematics Retargeting tailored to slim, short-legged Kuromi & My Melody:
+    1. Extracts pure joint delta rotations from the source skeleton (removing fat-body pivot offsets).
+    2. Rebuilds every bone's world transform strictly down the parent->child kinematic tree on our new Sanrio skeleton,
+       so tails, legs, arms, ears, and facial expressions NEVER detach or drift in ANY pose!
+    3. Evaluates actual posed mesh Z_min per clip so sitting, lying, sleeping, loafing, and rolling rest flush on Z=0!
     """
-    bi = bones.index(bone_name)
-    inv = np.asarray(invs[bi], dtype=np.float64).reshape(3, 4)
-    R_T = inv[:, :3]
-    old_pivot = -(R_T.T @ inv[:, 3])
-    new_p = np.asarray(new_world_pivot, dtype=np.float64)
-    new_inv_t = -(R_T @ new_p)
-    new_inv = np.column_stack([R_T, new_inv_t]).reshape(12)
-    invs[bi] = tuple(float(x) for x in new_inv)
+    nb = len(bones)
+    b_idx = {b: i for i, b in enumerate(bones)}
+
+    # Source bind rotations & pivots
+    R_src_bind = np.zeros((nb, 3, 3), dtype=np.float64)
+    P_src_bind = np.zeros((nb, 3), dtype=np.float64)
+    for i, inv in enumerate(src_invs):
+        M = np.asarray(inv, dtype=np.float64).reshape(3, 4)
+        R_T = M[:, :3]
+        R_b = R_T.T
+        R_src_bind[i] = R_b
+        P_src_bind[i] = -(R_b @ M[:, 3])
+
+    # New clean Identity-rotation Inverse bind matrices at our exact Sanrio joint pivots
+    P_new = np.zeros((nb, 3), dtype=np.float64)
+    new_invs = []
+    for i, b in enumerate(bones):
+        p = np.asarray(new_pivots[b], dtype=np.float64)
+        P_new[i] = p
+        M_new = np.column_stack([np.eye(3, dtype=np.float64), -p]).reshape(12)
+        new_invs.append(tuple(float(x) for x in M_new))
+
+    # Topological order from root ('hips') downward
+    topo = []
+    visited = set()
+
+    def visit(b):
+        if b in visited:
+            return
+        p = parent_tree.get(b)
+        if p is not None:
+            visit(p)
+        visited.add(b)
+        topo.append(b)
+
+    for b in bones:
+        visit(b)
+
+    # Pre-sample mesh vertices (excluding hidden 0-scale face shapes) for fast exact ground contact evaluation
+    v_arr = np.asarray(mb.verts, dtype=np.float64)[:, :3]
+    w_arr = np.asarray(mb.verts, dtype=np.float64)[:, 9:13]
+    bi_arr = np.asarray(mb.bones, dtype=np.int32)
+    face_set = {i for i, b in enumerate(bones) if b.startswith('eyes_') or b.startswith('mouth_')}
+    body_mask = np.array([bi_arr[k, 0] not in face_set for k in range(len(v_arr))], dtype=bool)
+    sample_idx = np.where(body_mask)[0][::4]  # ~3,500 body/hood/limb/tail sample vertices
+    sv_pos = v_arr[sample_idx]                # (M, 3)
+    sv_w = w_arr[sample_idx]                  # (M, 4)
+    sv_b = bi_arr[sample_idx]                 # (M, 4)
+
+    src_hips_i = b_idx['hips']
+    P_src_hips = P_src_bind[src_hips_i]
+    P_new_hips = P_new[src_hips_i]
+    hip_z_ratio = P_new_hips[2] / max(0.05, P_src_hips[2])  # ~0.118 / 0.200 = 0.59
+
+    grounded_clips = {
+        'idle', 'walk', 'sit', 'sit_loop', 'load', 'lie', 'lie_loop', 'sleep_in', 'sleep', 'wake',
+        'tap_l', 'tap_r', 'groom', 'scratch', 'yawn', 'loaf', 'stalk', 'tail', 'belly', 'sneeze', 'stare',
+        'iyada', 'please', 'cry'
+    }
+    airborne_or_roll = {'roll', 'run', 'both', 'dizzy', 'purr', 'stretch', 'meow', 'grab', 'pounce', 'leap', 'startle', 'dance'}
+    is_kuromi = ('tail3' in b_idx)
+    eye_bones = [i for i, b in enumerate(bones) if b.startswith('eyes_') and b != 'eyes_nose']
+    mouth_bones = [i for i, b in enumerate(bones) if b.startswith('mouth_')]
 
     for cl in clips:
-        old_pos = cl['data'][:, bi, :3].astype(np.float64)
-        cl['data'][:, bi, :3] = (new_p[None, :] + (old_pos - old_pivot[None, :]) * motion_scale).astype(np.float32)
+        cname = cl['name']
+        data = cl['data']
+        F = data.shape[0]
+
+        custom = apply_sanrio_custom_clips(cname, F, bones, b_idx, parent_tree, P_new, is_kuromi)
+
+        dR_new = np.zeros((nb, F, 3, 3), dtype=np.float64)
+        P_anim = np.zeros((nb, F, 3), dtype=np.float64)
+
+        if custom is not None:
+            R_loc_map, root_dp, face_mode = custom
+            for b in topo:
+                i = b_idx[b]
+                p_name = parent_tree.get(b)
+                if p_name is None:
+                    dR_new[i] = R_loc_map[b]
+                    P_anim[i] = P_new_hips[None, :] + root_dp
+                else:
+                    pi = b_idx[p_name]
+                    if b.startswith('eyes_') or b.startswith('mouth_'):
+                        dR_new[i] = dR_new[pi].copy()
+                        P_anim[i] = P_anim[pi].copy()
+                    else:
+                        dR_new[i] = np.einsum('fij,fjk->fik', dR_new[pi], R_loc_map[b])
+                        rest_offset = P_new[i] - P_new[pi]
+                        P_anim[i] = P_anim[pi] + np.einsum('fij,j->fi', dR_new[pi], rest_offset)
+
+            for f in range(F):
+                if face_mode[f] is not None:
+                    eb_on, mb_on = face_mode[f]
+                    for ei in eye_bones:
+                        data[f, ei, 7:10] = 1.0 if bones[ei] == eb_on else 0.0
+                    if 'eyes_nose' in b_idx:
+                        data[f, b_idx['eyes_nose'], 7:10] = 1.0
+                    for mi in mouth_bones:
+                        data[f, mi, 7:10] = 1.0 if bones[mi] == mb_on else 0.0
+        else:
+            # 1. Extract source world delta rotation dR_src[b, f] = R_kf(f) @ R_src_bind[b].T
+            dR_src = np.zeros((nb, F, 3, 3), dtype=np.float64)
+            for i in range(nb):
+                R_kf = quat_to_mat_batch(data[:, i, 3:7])  # (F, 3, 3)
+                dR_src[i] = np.einsum('fij,kj->fik', R_kf, R_src_bind[i])
+
+            # 2. Propagate damped local rotations & true FK positions down the Sanrio skeleton
+            for b in topo:
+                i = b_idx[b]
+                p_name = parent_tree.get(b)
+                alpha = rot_damping.get(b, 1.0)
+
+                if p_name is None:
+                    dR_new[i] = damp_rot_batch(dR_src[i], alpha)
+                    raw_dp = data[:, i, :3].astype(np.float64) - P_src_hips[None, :]
+                    dp = np.empty_like(raw_dp)
+                    dp[:, 0] = raw_dp[:, 0] * 0.72
+                    dp[:, 1] = raw_dp[:, 1] * 0.72
+                    dp[:, 2] = np.where(raw_dp[:, 2] < 0.0, raw_dp[:, 2] * hip_z_ratio, raw_dp[:, 2] * 0.82)
+                    P_anim[i] = P_new_hips[None, :] + dp
+                else:
+                    pi = b_idx[p_name]
+                    if b.startswith('eyes_') or b.startswith('mouth_'):
+                        dR_new[i] = dR_new[pi].copy()
+                        P_anim[i] = P_anim[pi].copy()
+                    else:
+                        R_local = np.einsum('fji,fjk->fik', dR_src[pi], dR_src[i])
+                        R_local_damped = damp_rot_batch(R_local, alpha)
+                        dR_new[i] = np.einsum('fij,fjk->fik', dR_new[pi], R_local_damped)
+                        rest_offset = P_new[i] - P_new[pi]
+                        P_anim[i] = P_anim[pi] + np.einsum('fij,j->fi', dR_new[pi], rest_offset)
+
+        # 3. Ground-contact Z calibration: prevent floor-sinking OR floating!
+        # Evaluate lowest posed Z of sample vertices on each frame
+        min_z_per_frame = np.empty(F, dtype=np.float64)
+        for f in range(F):
+            # Posed vertex z: sum_k w_k * (P_anim[b_k, f] + dR_new[b_k, f] @ (v - P_new[b_k]))_z
+            z_acc = np.zeros(len(sv_pos), dtype=np.float64)
+            for slot in range(4):
+                w = sv_w[:, slot]
+                b_ids = sv_b[:, slot]
+                diff = sv_pos - P_new[b_ids]  # (M, 3)
+                # Row 2 (Z component) of dR_new[b_ids, f]
+                rz = dR_new[b_ids, f, 2, :]   # (M, 3)
+                pz = P_anim[b_ids, f, 2] + np.sum(rz * diff, axis=1)
+                z_acc += w * pz
+            min_z_per_frame[f] = float(np.min(z_acc))
+
+        if cname in grounded_clips:
+            if cname in ('sit_loop', 'load', 'lie_loop', 'sleep', 'loaf', 'groom', 'scratch', 'yawn', 'stare', 'stalk'):
+                target_shift = 0.002 - float(np.percentile(min_z_per_frame, 10))
+                P_anim[:, :, 2] += target_shift
+            else:
+                # Transition clips (sit, lie, sleep_in, wake, belly, please, cry): align every frame's lowest body contact smoothly
+                if cname in ('sit', 'lie', 'sleep_in', 'wake', 'belly'):
+                    shift = 0.002 - min_z_per_frame
+                    P_anim[:, :, 2] += shift[None, :]
+                else:
+                    under = np.minimum(0.0, min_z_per_frame + 0.002)
+                    if np.any(under < 0.0):
+                        P_anim[:, :, 2] -= under[None, :]
+        elif cname in airborne_or_roll:
+            if cname == 'roll':
+                # Preserve the cute vertical pirouette hop while keeping feet above Z = 0.002!
+                base_min = float(np.min(min_z_per_frame))
+                P_anim[:, :, 2] += (0.002 - base_min)
+            else:
+                base_min = float(np.min(min_z_per_frame))
+                if base_min < -0.003:
+                    P_anim[:, :, 2] += (-0.003 - base_min)
+
+        # 4. Write clean FK world pos + quaternion back into clip data (preserving visibility scale data[:, i, 7:10])
+        new_data = np.empty_like(data)
+        for i in range(nb):
+            new_data[:, i, :3] = P_anim[i].astype(np.float32)
+            new_data[:, i, 3:7] = mat_to_quat_batch(dR_new[i]).astype(np.float32)
+            new_data[:, i, 7:10] = data[:, i, 7:10]
+        cl['data'] = new_data
+
+    return new_invs
 
 
 class MeshBuilder:
@@ -232,7 +493,7 @@ class MeshBuilder:
                 ang = (k / 4.0) * (0.5 * math.pi)
                 ring_pts.append(pts[-1] + tangents[-1] * (math.sin(ang) * cap_len))
                 ring_rads.append(rads[-1] * max(0.02, math.cos(ang)))
-                ring_t.append(tangents[-1]); ring_n.append(normals[i]); ring_b.append(binormals[i])
+                ring_t.append(tangents[-1]); ring_n.append(normals[-1]); ring_b.append(binormals[-1])
                 ring_s.append(1.0)
 
         nv = len(ring_pts)
@@ -337,63 +598,20 @@ def add_face_stroke(mb, pts_xz, half_widths, mat_id, bone_name, head_center, hea
     )
 
 
-def shift_upper_body_down(mb, bones, invs, clips, dz=-0.074, skip_bones=('leg.L', 'leg.R')):
-    """
-    Uniformly shifts all existing upper-body mesh vertices AND all non-leg bone world pivots by dz.
-    Preserves (vertex - pivot) == const for every upper bone (including eyes_* and mouth_*),
-    guaranteeing zero facial/pose drift while shortening exposed leg height underneath!
-    """
-    mb.verts = [
-        (v[0], v[1], v[2] + dz, v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12])
-        for v in mb.verts
-    ]
-    for bi, bname in enumerate(bones):
-        if bname in skip_bones:
-            continue
-        inv = np.asarray(invs[bi], dtype=np.float64).reshape(3, 4)
-        R_T = inv[:, :3]
-        old_pivot = -(R_T.T @ inv[:, 3])
-        new_p = old_pivot + np.array([0.0, 0.0, dz], dtype=np.float64)
-        new_inv_t = -(R_T @ new_p)
-        invs[bi] = tuple(float(x) for x in np.column_stack([R_T, new_inv_t]).reshape(12))
-        for cl in clips:
-            cl['data'][:, bi, 2] += np.float32(dz)
+DZ = -0.074  # Direct final Sanrio vertical coordinate offset (built directly in final Z coordinates!)
 
 
-def add_short_sanrio_legs(mb, leg_mat):
+def add_sanrio_body_and_limbs(mb, body_mat, leg_arm_mat=None):
     """
-    Short, stubby, cute Sanrio figure legs/feet (56% shorter than before) with a clean center gap!
-    """
-    for side, bname in [(+1.0, 'leg.L'), (-1.0, 'leg.R')]:
-        leg_pts = [
-            (side * 0.064,  0.002, 0.084),
-            (side * 0.065, -0.003, 0.056),
-            (side * 0.066, -0.008, 0.030),
-            (side * 0.066, -0.011, 0.014),
-        ]
-        leg_rads = [
-            (0.043, 0.045),
-            (0.042, 0.045),
-            (0.040, 0.045),
-            (0.032, 0.037),
-        ]
-        def leg_w(p, u, s, bn=bname):
-            wh = max(0.0, (0.30 - s) / 0.30) * 0.40
-            return {bn: 1.0 - wh, 'hips': wh}
-        mb.add_swept_tube(leg_pts, leg_rads, leg_mat, leg_w, nu=22, cap_start=True, cap_end=True, shaded=True)
-
-
-def add_slim_sanrio_body(mb, body_mat, leg_arm_mat=None):
-    """
-    Petite, slim Sanrio figure upper torso & dainty arms (legs are added after upper-body Z-lowering).
+    Builds the slim Sanrio figure torso, dainty arms, and short cute Sanrio legs
+    directly in their final world Z coordinates so joint pivots match 1:1!
     """
     if leg_arm_mat is None:
         leg_arm_mat = body_mat
 
-    # 1. Slim petite Sanrio doll torso (pre-shift Z = 0.132 .. 0.435 -> post-shift Z = 0.058 .. 0.361)
-    nz = 26
-    nu = 38
-    zs = np.linspace(0.132, 0.435, nz)
+    # 1. Slim petite Sanrio doll torso (Z = 0.058 .. 0.361)
+    nz, nu = 26, 38
+    zs = np.linspace(0.132 + DZ, 0.435 + DZ, nz)
     us = np.linspace(0.0, 2.0 * math.pi, nu, endpoint=False)
     P = np.zeros((nu, nz, 3), dtype=np.float64)
     N = np.zeros((nu, nz, 3), dtype=np.float64)
@@ -402,12 +620,12 @@ def add_slim_sanrio_body(mb, body_mat, leg_arm_mat=None):
         if t < 0.22:
             s = math.sin((t / 0.22) * 0.5 * math.pi)
             rx = 0.154 * max(0.03, s)
-            ry = 0.136 * max(0.03, s)
+            ry = 0.138 * max(0.03, s)
         else:
             u = (t - 0.22) / 0.78
             taper = 1.0 - 0.34 * (u ** 1.18)
             rx = 0.154 * taper
-            ry = 0.136 * taper
+            ry = 0.138 * taper
         cy = 0.006 * (1.0 - t)
         return max(0.005, rx), max(0.005, ry), cy
 
@@ -426,7 +644,7 @@ def add_slim_sanrio_body(mb, body_mat, leg_arm_mat=None):
             N[iu, iv] = n / np.linalg.norm(n)
 
     def torso_weights(p, u01, v01):
-        z = p[2]
+        z = p[2] - DZ
         w_hips = max(0.0, min(1.0, (0.245 - z) / 0.095))
         w_neck = max(0.0, min(1.0, (z - 0.385) / 0.060))
         mid = max(0.0, 1.0 - w_hips - w_neck)
@@ -435,13 +653,32 @@ def add_slim_sanrio_body(mb, body_mat, leg_arm_mat=None):
 
     mb.add_grid(P, N, body_mat, torso_weights, shaded=True, wrap_u=True)
 
-    # 2. Dainty slender Sanrio paws/arms attached at slim shoulders (±0.142, -0.012, 0.372)
+    # 2. Short, cute stubby Sanrio legs deeply socketed into pelvis (Z = 0.014 .. 0.088, X = ±0.064)
+    for side, bname in [(+1.0, 'leg.L'), (-1.0, 'leg.R')]:
+        leg_pts = [
+            (side * 0.062,  0.004, 0.094),  # embedded well inside pelvis!
+            (side * 0.064,  0.000, 0.064),
+            (side * 0.065, -0.006, 0.036),
+            (side * 0.065, -0.010, 0.016),
+        ]
+        leg_rads = [
+            (0.044, 0.046),
+            (0.042, 0.045),
+            (0.040, 0.045),
+            (0.033, 0.038),
+        ]
+        def leg_w(p, u, s, bn=bname):
+            wh = max(0.0, (0.34 - s) / 0.34) * 0.45
+            return {bn: 1.0 - wh, 'hips': wh}
+        mb.add_swept_tube(leg_pts, leg_rads, leg_arm_mat, leg_w, nu=22, cap_start=True, cap_end=True, shaded=True)
+
+    # 3. Dainty slender Sanrio arms deeply socketed into slim shoulders (X = ±0.105 .. ±0.214)
     for side, bname in [(+1.0, 'arm.L'), (-1.0, 'arm.R')]:
         arm_pts = [
-            (side * 0.128, -0.008, 0.372),
-            (side * 0.162, -0.018, 0.346),
-            (side * 0.194, -0.028, 0.312),
-            (side * 0.218, -0.036, 0.278),
+            (side * 0.102, -0.004, 0.374 + DZ),  # embedded deep inside chest/shoulder!
+            (side * 0.142, -0.012, 0.354 + DZ),
+            (side * 0.180, -0.022, 0.322 + DZ),
+            (side * 0.210, -0.032, 0.288 + DZ),
         ]
         arm_rads = [
             (0.036, 0.035),
@@ -450,7 +687,7 @@ def add_slim_sanrio_body(mb, body_mat, leg_arm_mat=None):
             (0.032, 0.031),
         ]
         def arm_w(p, u, s, bn=bname):
-            wc = max(0.0, (0.28 - s) / 0.28) * 0.40
+            wc = max(0.0, (0.34 - s) / 0.34) * 0.45
             return {bn: 1.0 - wc, 'chest': wc}
         mb.add_swept_tube(arm_pts, arm_rads, leg_arm_mat, arm_w, nu=20, cap_start=True, cap_end=True, shaded=True)
 
@@ -529,7 +766,6 @@ def add_rolled_hood(mb, head_center, inner_radii, outer_radii, opening_fn, mat_i
 
     mb.add_grid(P, N, mat_id, weight_fn, shaded=True, wrap_u=True)
 
-    # Seal back pole cleanly
     pole_p = np.array([cx, cy + ory, cz], dtype=np.float64)
     pole_n = np.array([0.0, 1.0, 0.0], dtype=np.float64)
     pole_idx = mb.add_vert(pole_p, pole_n, mat_id, weight_fn(pole_p, 0.5, 1.0), shaded=True)
@@ -589,11 +825,11 @@ def write_cat3_bin(out_path, bone_names, invs, mb, clips):
     packed = comp.compress(bytes(buf)) + comp.flush()
     with open(out_path, 'wb') as f:
         f.write(packed)
-    print(f"Wrote {os.path.basename(out_path)}: bones={bone_cnt}, verts={vert_cnt:,}, tris={tri_cnt//3:,}, clips={len(clips)}, raw={len(buf):,} B -> packed={len(packed):,} B")
+    print(f"Wrote {os.path.basename(out_path)}: bones={bone_cnt}, verts={vert_cnt:,}, tris={tri_cnt//3:,}, clips={len(clips)}, packed={len(packed):,} B")
 
 
 # ==============================================================================
-# 1. BUILD SLIM SANRIO KUROMI (kuromi3d.bin)
+# 1. BUILD KUROMI WITH DEEPLY ATTACHED TAIL & FULL FK RETARGETING (kuromi3d.bin)
 # ==============================================================================
 def build_kuromi():
     src_bones, src_invs, src_clips = load_raw_cat3('hachiware3d')
@@ -605,64 +841,64 @@ def build_kuromi():
     mouth_def_i = src_bones.index('mouth_def')
     invs = list(src_invs) + [src_invs[eyes_def_i], src_invs[mouth_def_i]]
 
-    M_WHITE = 0      # FixedCoat.Base = #FFFCF9
-    M_HOOD  = 1      # FixedCoat.Eye  = #2A2430
-    M_SHINE = 5      # #FFFFFF
-    M_INK   = 6      # #372218
-    M_BLUSH = 7      # #FAC8D0
-    M_PINK  = 14     # #F79AC1
-    M_MOUTH = 15     # #F586A7
+    M_WHITE = 0
+    M_HOOD  = 1
+    M_SHINE = 5
+    M_INK   = 6
+    M_BLUSH = 7
+    M_PINK  = 14
+    M_MOUTH = 15
 
     mb = MeshBuilder(bones)
 
-    # 1. Slim petite Sanrio figure body!
-    add_slim_sanrio_body(mb, body_mat=M_WHITE, leg_arm_mat=M_WHITE)
+    # 1. Slim Sanrio body, dainty socketed arms, and short cute legs
+    add_sanrio_body_and_limbs(mb, body_mat=M_WHITE, leg_arm_mat=M_WHITE)
 
-    # 2. Compact, sleek Sanrio oval head
-    HEAD_C = (0.0, -0.005, 0.628)
+    # 2. Compact Sanrio oval head (in final Z coordinates!)
+    HEAD_C = (0.0, -0.005, 0.628 + DZ)
     HEAD_R_IN = (0.316, 0.272, 0.252)
     HEAD_R_OUT = (0.333, 0.288, 0.268)
 
     def head_w(p, u, v):
-        wn = max(0.0, (0.425 - p[2]) / 0.07) * 0.35
+        wn = max(0.0, ((0.425 + DZ) - p[2]) / 0.07) * 0.35
         return {'head': 1.0 - wn, 'neck': wn}
 
     mb.add_ellipsoid(HEAD_C, HEAD_R_IN, M_WHITE, head_w, nu=48, nv=32, shaded=True, shade_scale=0.75)
 
-    # 3. Sleek Black Jester Hood with sharp V-shaped widow's-peak
+    # 3. Sleek Black Jester Hood with sharp V-peak
     def kuromi_opening(theta):
         ct, st = math.cos(theta), math.sin(theta)
         x = 0.236 * ct
         if st >= 0.0:
-            base_z = 0.576 + 0.148 * (st ** 0.80)
+            base_z = (0.576 + DZ) + 0.148 * (st ** 0.80)
             v_dip = 0.068 * (max(0.0, 1.0 - abs(x) / 0.098) ** 1.35) * (st ** 1.4)
             z = base_z - v_dip
         else:
-            z = 0.576 - 0.124 * ((-st) ** 0.88)
+            z = (0.576 + DZ) - 0.124 * ((-st) ** 0.88)
         return x, z
 
     add_rolled_hood(mb, HEAD_C, HEAD_R_IN, HEAD_R_OUT, kuromi_opening, M_HOOD, head_w, n_theta=96, n_rings=34)
 
-    # 4. 3D Relief Pastel-Pink Skull Emblem on Forehead
-    add_face_disc(mb, 0.0, 0.778, 0.058, 0.045, M_PINK, 'head', HEAD_C, HEAD_R_OUT, lift=0.0085, nu=30, nr=5, shaded=True)
-    add_face_disc(mb, 0.0, 0.733, 0.031, 0.019, M_PINK, 'head', HEAD_C, HEAD_R_OUT, lift=0.0080, nu=22, nr=4, shaded=True)
-    add_face_disc(mb, +0.021, 0.773, 0.012, 0.0155, M_INK, 'head', HEAD_C, HEAD_R_OUT, lift=0.0125, tilt_deg=-20.0, nu=18, nr=3, shaded=False)
-    add_face_disc(mb, -0.021, 0.773, 0.012, 0.0155, M_INK, 'head', HEAD_C, HEAD_R_OUT, lift=0.0125, tilt_deg=+20.0, nu=18, nr=3, shaded=False)
+    # 4. 3D Relief Pastel-Pink Skull Emblem
+    add_face_disc(mb, 0.0, 0.778 + DZ, 0.058, 0.045, M_PINK, 'head', HEAD_C, HEAD_R_OUT, lift=0.0085, nu=30, nr=5, shaded=True)
+    add_face_disc(mb, 0.0, 0.733 + DZ, 0.031, 0.019, M_PINK, 'head', HEAD_C, HEAD_R_OUT, lift=0.0080, nu=22, nr=4, shaded=True)
+    add_face_disc(mb, +0.021, 0.773 + DZ, 0.012, 0.0155, M_INK, 'head', HEAD_C, HEAD_R_OUT, lift=0.0125, tilt_deg=-20.0, nu=18, nr=3, shaded=False)
+    add_face_disc(mb, -0.021, 0.773 + DZ, 0.012, 0.0155, M_INK, 'head', HEAD_C, HEAD_R_OUT, lift=0.0125, tilt_deg=+20.0, nu=18, nr=3, shaded=False)
     for tx in (-0.010, +0.010):
-        add_face_stroke(mb, [(tx, 0.718), (tx, 0.732)], [0.0028, 0.0028], M_INK, 'head', HEAD_C, HEAD_R_OUT, lift=0.012, nu=8, shaded=False)
+        add_face_stroke(mb, [(tx, 0.718 + DZ), (tx, 0.732 + DZ)], [0.0028, 0.0028], M_INK, 'head', HEAD_C, HEAD_R_OUT, lift=0.012, nu=8, shaded=False)
 
-    # 5. Sleek Jester Hat Ear Cones + Round Pom-Pom Spheres (ear.L, ear.R)
+    # 5. Jester Hat Ear Cones deeply socketed into hood + Pom-Poms
     for side, eb in [(+1.0, 'ear.L'), (-1.0, 'ear.R')]:
         cone_pts = [
-            (side * 0.145, +0.008, 0.778),
-            (side * 0.192, +0.015, 0.845),
-            (side * 0.240, +0.024, 0.914),
-            (side * 0.286, +0.034, 0.980),
-            (side * 0.324, +0.044, 1.036),
-            (side * 0.346, +0.050, 1.070),
+            (side * 0.132, +0.006, 0.758 + DZ),  # embedded deep inside hood!
+            (side * 0.188, +0.015, 0.840 + DZ),
+            (side * 0.238, +0.024, 0.912 + DZ),
+            (side * 0.284, +0.034, 0.978 + DZ),
+            (side * 0.322, +0.044, 1.034 + DZ),
+            (side * 0.345, +0.050, 1.068 + DZ),
         ]
         cone_rads = [
-            (0.095, 0.088),
+            (0.098, 0.090),
             (0.080, 0.074),
             (0.062, 0.058),
             (0.044, 0.042),
@@ -670,52 +906,49 @@ def build_kuromi():
             (0.018, 0.018),
         ]
         def ear_w(p, u, s, ebone=eb):
-            wh = max(0.0, (0.26 - s) / 0.26) * 0.70
+            wh = max(0.0, (0.30 - s) / 0.30) * 0.75
             return {ebone: 1.0 - wh, 'head': wh}
         mb.add_swept_tube(cone_pts, cone_rads, M_HOOD, ear_w, nu=26, cap_start=True, cap_end=True, shaded=True)
 
-        pom_c = (side * 0.360, +0.055, 1.092)
+        pom_c = (side * 0.360, +0.055, 1.090 + DZ)
         mb.add_ellipsoid(pom_c, (0.056, 0.056, 0.056), M_HOOD, lambda p, u, v, ebone=eb: {ebone: 1.0}, nu=24, nv=16, shaded=True, shade_scale=1.15)
 
-    # 6. Dainty 6-Pointed Jester Collar tailored to the slim neck & shoulders!
+    # 6. Dainty 6-Pointed Jester Collar
     collar_angles_deg = [-120.0, -60.0, -176.0, -4.0, +54.0, +126.0]
-    mb.add_ellipsoid((0.0, 0.002, 0.402), (0.136, 0.126, 0.024), M_HOOD,
+    mb.add_ellipsoid((0.0, 0.002, 0.402 + DZ), (0.136, 0.126, 0.024), M_HOOD,
                      lambda p, u, v: {'neck': 0.55, 'chest': 0.45}, nu=32, nv=12, shaded=True)
     for ang_deg in collar_angles_deg:
         rad = math.radians(ang_deg)
         dx, dy = math.cos(rad), math.sin(rad)
         petal_pts = [
-            (dx * 0.105, 0.002 + dy * 0.098, 0.404),
-            (dx * 0.150, 0.002 + dy * 0.140, 0.382),
-            (dx * 0.190, 0.002 + dy * 0.178, 0.356),
-            (dx * 0.220, 0.002 + dy * 0.205, 0.332),
+            (dx * 0.105, 0.002 + dy * 0.098, 0.404 + DZ),
+            (dx * 0.150, 0.002 + dy * 0.140, 0.382 + DZ),
+            (dx * 0.190, 0.002 + dy * 0.178, 0.356 + DZ),
+            (dx * 0.220, 0.002 + dy * 0.205, 0.332 + DZ),
         ]
-        petal_rads = [
-            (0.014, 0.058),
-            (0.012, 0.040),
-            (0.010, 0.022),
-            (0.007, 0.008),
-        ]
+        petal_rads = [(0.014, 0.058), (0.012, 0.040), (0.010, 0.022), (0.007, 0.008)]
         mb.add_swept_tube(
             petal_pts, petal_rads, M_HOOD,
             lambda p, u, s: {'chest': 0.65, 'neck': 0.35},
             nu=16, cap_start=True, cap_end=True, shaded=True, up_hint=(0.0, 0.0, 1.0)
         )
-        tip_c = (dx * 0.232, 0.002 + dy * 0.216, 0.325)
+        tip_c = (dx * 0.232, 0.002 + dy * 0.216, 0.325 + DZ)
         mb.add_ellipsoid(tip_c, (0.020, 0.020, 0.020), M_PINK,
                          lambda p, u, v: {'chest': 0.70, 'neck': 0.30}, nu=16, nv=12, shaded=True)
 
-    # 7. Sleek Articulated Black Imp Tail starting cleanly at the back of her slim hip!
+    # 7. DEEPLY EMBEDDED Articulated Black Imp Tail (starts at Y=+0.055 deep inside pelvis Y=+0.134!)
     tail_pts = [
-        (0.000, 0.125, 0.192),
-        (0.032, 0.195, 0.212),
-        (0.068, 0.258, 0.244),
-        (0.104, 0.302, 0.286),
-        (0.136, 0.334, 0.336),
-        (0.160, 0.354, 0.382),
+        (0.000, 0.055, 0.194 + DZ),  # deep inside torso — ZERO gap from any angle!
+        (0.000, 0.112, 0.196 + DZ),  # exact tail1 pivot inside lower back wall
+        (0.024, 0.165, 0.212 + DZ),
+        (0.054, 0.214, 0.242 + DZ),  # exact tail2 pivot
+        (0.088, 0.256, 0.284 + DZ),
+        (0.116, 0.286, 0.332 + DZ),  # exact tail3 pivot
+        (0.138, 0.306, 0.376 + DZ),
     ]
     tail_rads = [
-        (0.019, 0.019),
+        (0.028, 0.028),  # smooth flared tail root blending cleanly into lower back
+        (0.022, 0.022),
         (0.018, 0.018),
         (0.016, 0.016),
         (0.015, 0.015),
@@ -723,110 +956,90 @@ def build_kuromi():
         (0.012, 0.012),
     ]
     def tail_w(p, u, s):
-        if s < 0.35:
-            t = s / 0.35
-            return {'hips': (1.0 - t) * 0.35, 'tail1': 1.0 - (1.0 - t) * 0.35 - t * 0.35, 'tail2': t * 0.35}
-        elif s < 0.70:
-            t = (s - 0.35) / 0.35
+        if s < 0.22:
+            t = s / 0.22
+            return {'hips': 1.0 - t * 0.65, 'tail1': t * 0.65}
+        elif s < 0.52:
+            t = (s - 0.22) / 0.30
+            return {'hips': (1.0 - t) * 0.35, 'tail1': 0.65 + (1.0 - t) * 0.0, 'tail2': t * 0.35}
+        elif s < 0.80:
+            t = (s - 0.52) / 0.28
             return {'tail1': (1.0 - t) * 0.35, 'tail2': 0.65, 'tail3': t * 0.35}
         else:
-            t = (s - 0.70) / 0.30
-            return {'tail2': (1.0 - t) * 0.35, 'tail3': 0.65 + t * 0.35}
-    mb.add_swept_tube(tail_pts, tail_rads, M_HOOD, tail_w, nu=16, cap_start=True, cap_end=True, shaded=True)
+            t = (s - 0.80) / 0.20
+            return {'tail2': (1.0 - t) * 0.30, 'tail3': 0.70 + t * 0.30}
+    mb.add_swept_tube(tail_pts, tail_rads, M_HOOD, tail_w, nu=18, cap_start=True, cap_end=True, shaded=True)
 
     spade_pts = [
-        (0.154, 0.348, 0.372),
-        (0.166, 0.358, 0.395),
-        (0.178, 0.368, 0.420),
-        (0.188, 0.376, 0.444),
-        (0.196, 0.382, 0.466),
+        (0.133, 0.301, 0.366 + DZ),
+        (0.145, 0.312, 0.390 + DZ),
+        (0.157, 0.322, 0.415 + DZ),
+        (0.167, 0.330, 0.439 + DZ),
+        (0.175, 0.336, 0.460 + DZ),
     ]
-    spade_rads = [
-        (0.012, 0.012),
-        (0.038, 0.040),
-        (0.028, 0.030),
-        (0.015, 0.016),
-        (0.004, 0.004),
-    ]
+    spade_rads = [(0.012, 0.012), (0.038, 0.040), (0.028, 0.030), (0.015, 0.016), (0.004, 0.004)]
     mb.add_swept_tube(spade_pts, spade_rads, M_HOOD, lambda p, u, s: {'tail3': 1.0},
                       nu=18, cap_start=True, cap_end=True, shaded=True, up_hint=(0.6, 0.8, 0.0))
 
     # 8. Blush + Pink Oval Nose
     for side in (+1.0, -1.0):
-        add_face_disc(mb, side * 0.182, 0.544, 0.030, 0.016, M_BLUSH, 'head', HEAD_C, HEAD_R_IN, lift=0.005, nu=20, nr=3, shaded=False)
-    add_face_disc(mb, 0.0, 0.560, 0.019, 0.013, M_PINK, 'eyes_nose', HEAD_C, HEAD_R_IN, lift=0.0085, nu=22, nr=4, shaded=False)
+        add_face_disc(mb, side * 0.182, 0.544 + DZ, 0.030, 0.016, M_BLUSH, 'head', HEAD_C, HEAD_R_IN, lift=0.005, nu=20, nr=3, shaded=False)
+    add_face_disc(mb, 0.0, 0.560 + DZ, 0.019, 0.013, M_PINK, 'eyes_nose', HEAD_C, HEAD_R_IN, lift=0.0085, nu=22, nr=4, shaded=False)
 
     # 9. Kuromi's 5 Animated Eye Expressions
     for side in (+1.0, -1.0):
-        ex, ez = side * 0.120, 0.588
+        ex, ez = side * 0.120, 0.588 + DZ
         def cheeky_cut(lx, lz, s=side):
             return 0.024 + 0.42 * (lx * s)
         add_face_disc(mb, ex, ez, 0.030, 0.042, M_INK, 'eyes_def', HEAD_C, HEAD_R_IN,
                       lift=0.0065, nu=28, nr=5, shaded=False, upper_cut=cheeky_cut)
-        lash_pts = [
-            (side * 0.092, 0.598),
-            (side * 0.120, 0.612),
-            (side * 0.148, 0.625),
-            (side * 0.164, 0.638),
-        ]
+        lash_pts = [(side * 0.092, 0.598 + DZ), (side * 0.120, 0.612 + DZ), (side * 0.148, 0.625 + DZ), (side * 0.164, 0.638 + DZ)]
         add_face_stroke(mb, lash_pts, [0.0048, 0.0058, 0.0058, 0.0036], M_INK, 'eyes_def', HEAD_C, HEAD_R_IN, lift=0.0085, nu=10, shaded=False)
-        add_face_stroke(mb, [(side * 0.145, 0.602), (side * 0.162, 0.611)], [0.0042, 0.0028], M_INK, 'eyes_def', HEAD_C, HEAD_R_IN, lift=0.0085, nu=8, shaded=False)
-        add_face_disc(mb, side * 0.111, 0.595, 0.0088, 0.0105, M_SHINE, 'eyes_def', HEAD_C, HEAD_R_IN, lift=0.0095, nu=16, nr=3, shaded=False)
+        add_face_stroke(mb, [(side * 0.145, 0.602 + DZ), (side * 0.162, 0.611 + DZ)], [0.0042, 0.0028], M_INK, 'eyes_def', HEAD_C, HEAD_R_IN, lift=0.0085, nu=8, shaded=False)
+        add_face_disc(mb, side * 0.111, 0.595 + DZ, 0.0088, 0.0105, M_SHINE, 'eyes_def', HEAD_C, HEAD_R_IN, lift=0.0095, nu=16, nr=3, shaded=False)
 
     for side in (+1.0, -1.0):
-        ex, ez = side * 0.120, 0.590
+        ex, ez = side * 0.120, 0.590 + DZ
         add_face_disc(mb, ex, ez, 0.032, 0.044, M_INK, 'eyes_sparkle', HEAD_C, HEAD_R_IN, lift=0.0065, nu=28, nr=5, shaded=False)
-        add_face_stroke(mb, [(side * 0.092, 0.604), (side * 0.124, 0.620), (side * 0.164, 0.640)], [0.0048, 0.0058, 0.0036],
+        add_face_stroke(mb, [(side * 0.092, 0.604 + DZ), (side * 0.124, 0.620 + DZ), (side * 0.164, 0.640 + DZ)], [0.0048, 0.0058, 0.0036],
                         M_INK, 'eyes_sparkle', HEAD_C, HEAD_R_IN, lift=0.0085, nu=10, shaded=False)
-        add_face_disc(mb, side * 0.111, 0.602, 0.0115, 0.013, M_SHINE, 'eyes_sparkle', HEAD_C, HEAD_R_IN, lift=0.0098, nu=16, nr=3, shaded=False)
-        add_face_disc(mb, side * 0.130, 0.576, 0.0058, 0.0065, M_SHINE, 'eyes_sparkle', HEAD_C, HEAD_R_IN, lift=0.0098, nu=14, nr=2, shaded=False)
+        add_face_disc(mb, side * 0.111, 0.602 + DZ, 0.0115, 0.013, M_SHINE, 'eyes_sparkle', HEAD_C, HEAD_R_IN, lift=0.0098, nu=16, nr=3, shaded=False)
+        add_face_disc(mb, side * 0.130, 0.576 + DZ, 0.0058, 0.0065, M_SHINE, 'eyes_sparkle', HEAD_C, HEAD_R_IN, lift=0.0098, nu=14, nr=2, shaded=False)
 
     for side in (+1.0, -1.0):
-        arc = [
-            (side * 0.092, 0.580),
-            (side * 0.108, 0.598),
-            (side * 0.124, 0.603),
-            (side * 0.140, 0.595),
-            (side * 0.154, 0.582),
-        ]
+        arc = [(side * 0.092, 0.580 + DZ), (side * 0.108, 0.598 + DZ), (side * 0.124, 0.603 + DZ), (side * 0.140, 0.595 + DZ), (side * 0.154, 0.582 + DZ)]
         add_face_stroke(mb, arc, [0.0048, 0.0062, 0.0066, 0.0062, 0.0044], M_INK, 'eyes_happy', HEAD_C, HEAD_R_IN, lift=0.0085, nu=10, shaded=False)
-        add_face_stroke(mb, [(side * 0.147, 0.591), (side * 0.164, 0.604)], [0.0040, 0.0028], M_INK, 'eyes_happy', HEAD_C, HEAD_R_IN, lift=0.0085, nu=8, shaded=False)
+        add_face_stroke(mb, [(side * 0.147, 0.591 + DZ), (side * 0.164, 0.604 + DZ)], [0.0040, 0.0028], M_INK, 'eyes_happy', HEAD_C, HEAD_R_IN, lift=0.0085, nu=8, shaded=False)
 
     for side in (+1.0, -1.0):
-        ex, ez = side * 0.120, 0.586
+        ex, ez = side * 0.120, 0.586 + DZ
         add_face_disc(mb, ex, ez, 0.030, 0.040, M_INK, 'eyes_worried', HEAD_C, HEAD_R_IN, lift=0.0065, nu=26, nr=4, shaded=False)
-        add_face_stroke(mb, [(side * 0.094, 0.626), (side * 0.125, 0.616), (side * 0.155, 0.610)],
+        add_face_stroke(mb, [(side * 0.094, 0.626 + DZ), (side * 0.125, 0.616 + DZ), (side * 0.155, 0.610 + DZ)],
                         [0.0048, 0.0048, 0.0040], M_INK, 'eyes_worried', HEAD_C, HEAD_R_IN, lift=0.009, nu=9, shaded=False)
-        add_face_disc(mb, side * 0.110, 0.596, 0.0098, 0.0115, M_SHINE, 'eyes_worried', HEAD_C, HEAD_R_IN, lift=0.0098, nu=14, nr=2, shaded=False)
-        add_face_disc(mb, side * 0.130, 0.560, 0.0088, 0.0062, M_SHINE, 'eyes_worried', HEAD_C, HEAD_R_IN, lift=0.0098, nu=14, nr=2, shaded=False)
+        add_face_disc(mb, side * 0.110, 0.596 + DZ, 0.0098, 0.0115, M_SHINE, 'eyes_worried', HEAD_C, HEAD_R_IN, lift=0.0098, nu=14, nr=2, shaded=False)
+        add_face_disc(mb, side * 0.130, 0.560 + DZ, 0.0088, 0.0062, M_SHINE, 'eyes_worried', HEAD_C, HEAD_R_IN, lift=0.0098, nu=14, nr=2, shaded=False)
 
     for side in (+1.0, -1.0):
-        arc = [
-            (side * 0.094, 0.592),
-            (side * 0.110, 0.579),
-            (side * 0.126, 0.576),
-            (side * 0.142, 0.582),
-            (side * 0.158, 0.595),
-        ]
+        arc = [(side * 0.094, 0.592 + DZ), (side * 0.110, 0.579 + DZ), (side * 0.126, 0.576 + DZ), (side * 0.142, 0.582 + DZ), (side * 0.158, 0.595 + DZ)]
         add_face_stroke(mb, arc, [0.0044, 0.0060, 0.0064, 0.0060, 0.0040], M_INK, 'eyes_shut', HEAD_C, HEAD_R_IN, lift=0.0085, nu=10, shaded=False)
 
     # 10. Kuromi's 4 Mouth Expressions
-    smirk = [(-0.031, 0.522), (-0.014, 0.514), (+0.005, 0.514), (+0.024, 0.521), (+0.038, 0.533)]
+    smirk = [(-0.031, 0.522 + DZ), (-0.014, 0.514 + DZ), (+0.005, 0.514 + DZ), (+0.024, 0.521 + DZ), (+0.038, 0.533 + DZ)]
     add_face_stroke(mb, smirk, [0.0042, 0.0050, 0.0052, 0.0050, 0.0038], M_INK, 'mouth_def', HEAD_C, HEAD_R_IN, lift=0.0085, nu=10, shaded=False)
 
-    calm_m = [(-0.021, 0.520), (0.0, 0.515), (+0.021, 0.520)]
+    calm_m = [(-0.021, 0.520 + DZ), (0.0, 0.515 + DZ), (+0.021, 0.520 + DZ)]
     add_face_stroke(mb, calm_m, [0.0040, 0.0046, 0.0040], M_INK, 'mouth_closed', HEAD_C, HEAD_R_IN, lift=0.0085, nu=9, shaded=False)
 
-    wob = [(-0.033, 0.514), (-0.016, 0.523), (0.0, 0.515), (+0.016, 0.523), (+0.033, 0.514)]
+    wob = [(-0.033, 0.514 + DZ), (-0.016, 0.523 + DZ), (0.0, 0.515 + DZ), (+0.016, 0.523 + DZ), (+0.033, 0.514 + DZ)]
     add_face_stroke(mb, wob, [0.0040, 0.0048, 0.0048, 0.0048, 0.0040], M_INK, 'mouth_wobble', HEAD_C, HEAD_R_IN, lift=0.0085, nu=9, shaded=False)
 
-    add_face_disc(mb, 0.0, 0.517, 0.033, 0.019, M_INK, 'mouth_grin', HEAD_C, HEAD_R_IN, lift=0.0062, nu=22, nr=4, shaded=False,
+    add_face_disc(mb, 0.0, 0.517 + DZ, 0.033, 0.019, M_INK, 'mouth_grin', HEAD_C, HEAD_R_IN, lift=0.0062, nu=22, nr=4, shaded=False,
                   upper_cut=lambda lx, lz: 0.007)
-    add_face_disc(mb, 0.0, 0.514, 0.027, 0.014, M_MOUTH, 'mouth_grin', HEAD_C, HEAD_R_IN, lift=0.0076, nu=20, nr=3, shaded=False,
+    add_face_disc(mb, 0.0, 0.514 + DZ, 0.027, 0.014, M_MOUTH, 'mouth_grin', HEAD_C, HEAD_R_IN, lift=0.0076, nu=20, nr=3, shaded=False,
                   upper_cut=lambda lx, lz: 0.0045)
-    add_face_disc(mb, +0.0165, 0.520, 0.0058, 0.0058, M_SHINE, 'mouth_grin', HEAD_C, HEAD_R_IN, lift=0.0092, nu=12, nr=2, shaded=False)
+    add_face_disc(mb, +0.0165, 0.520 + DZ, 0.0058, 0.0058, M_SHINE, 'mouth_grin', HEAD_C, HEAD_R_IN, lift=0.0092, nu=12, nr=2, shaded=False)
 
-    # 11. Build 36 Animation Clips & retarget limb/tail/ear pivots to match slim Sanrio proportions!
+    # 11. Assemble 36 raw clips (before full FK retargeting!)
     grin_clips = {'run', 'tap_l', 'tap_r', 'both', 'meow', 'pounce', 'leap', 'tail'}
     out_clips = []
     for cl in src_clips:
@@ -861,12 +1074,9 @@ def build_kuromi():
                 fi = (f * 3) % len(idle_clip_data)
                 for tb in ['tail1', 'tail2', 'tail3']:
                     nd[f, src_map[tb], :] = idle_clip_data[fi, src_map[tb], :]
-            nd[:, src_map['eyes_def'], :7] = mc['data'][:, mom_map['eyes_def'], :7]
             nd[:, src_map['eyes_def'], 7:10] = 1.0
-            nd[:, src_map['eyes_nose'], :7] = mc['data'][:, mom_map['eyes_def'], :7]
             nd[:, src_map['eyes_nose'], 7:10] = 1.0
             nd[:, src_map['mouth_def'], 7:10] = 0.0
-            nd[:, src_map['mouth_grin'], :7] = mc['data'][:, mom_map['mouth_def'], :7]
             nd[:, src_map['mouth_grin'], 7:10] = 1.0
             out_clips.append({
                 'name': 'iyada', 'count': cnt, 'loop': mc['loop'],
@@ -881,11 +1091,9 @@ def build_kuromi():
             mid_both = len(both_cl) // 2
             for f in range(cnt):
                 env = math.sin(min(1.0, min(f, cnt - 1 - f) / max(1.0, cnt * 0.18)) * 0.5 * math.pi)
-                wob = 0.020 * math.sin(f * 0.45) * env
                 for ab in ['arm.L', 'arm.R']:
                     ai = src_map[ab]
                     nd[f, ai, :7] = (1.0 - env) * idle_ref[ai, :7] + env * both_cl[mid_both, ai, :7]
-                    nd[f, ai, 2] += 0.045 * env + wob
                     q = nd[f, ai, 3:7]
                     qn = np.linalg.norm(q)
                     if qn > 1e-6:
@@ -894,19 +1102,14 @@ def build_kuromi():
                 fi = (f * 2) % len(idle_clip_data)
                 for tb in ['tail1', 'tail2', 'tail3']:
                     nd[f, src_map[tb], :] = idle_clip_data[fi, src_map[tb], :]
-            nd[:, src_map['eyes_nose'], :7] = mc['data'][:, mom_map['eyes_def'], :7]
             nd[:, src_map['eyes_nose'], 7:10] = 1.0
             nd[:, src_map['eyes_def'], 7:10] = 0.0
             nd[:, src_map['mouth_def'], 7:10] = 0.0
             if mc['name'] == 'please':
-                nd[:, src_map['eyes_happy'], :7] = mc['data'][:, mom_map['eyes_def'], :7]
                 nd[:, src_map['eyes_happy'], 7:10] = 1.0
-                nd[:, src_map['mouth_grin'], :7] = mc['data'][:, mom_map['mouth_def'], :7]
                 nd[:, src_map['mouth_grin'], 7:10] = 1.0
             else:
-                nd[:, src_map['eyes_worried'], :7] = mc['data'][:, mom_map['eyes_def'], :7]
                 nd[:, src_map['eyes_worried'], 7:10] = 1.0
-                nd[:, src_map['mouth_wobble'], :7] = mc['data'][:, mom_map['mouth_def'], :7]
                 nd[:, src_map['mouth_wobble'], 7:10] = 1.0
             out_clips.append({
                 'name': mc['name'], 'count': cnt, 'loop': mc['loop'],
@@ -924,42 +1127,62 @@ def build_kuromi():
                 fi = (f * 3) % len(idle_clip_data)
                 for tb in ['tail1', 'tail2', 'tail3']:
                     nd[f, src_map[tb], :] = idle_clip_data[fi, src_map[tb], :]
-                dh = nd[f, src_map['head'], :3] - idle_ref[src_map['head'], :3]
-                for eb in ['ear.L', 'ear.R']:
-                    nd[f, src_map[eb], :3] = idle_ref[src_map[eb], :3] + dh
-                    nd[f, src_map[eb], 3:7] = nd[f, src_map['head'], 3:7]
-            nd[:, src_map['eyes_nose'], :7] = uc['data'][:, usa_map['eyes_def'], :7]
+                nd[f, src_map['ear.L'], 3:7] = nd[f, src_map['head'], 3:7]
+                nd[f, src_map['ear.R'], 3:7] = nd[f, src_map['head'], 3:7]
             nd[:, src_map['eyes_nose'], 7:10] = 1.0
             nd[:, src_map['eyes_def'], 7:10] = 0.0
-            nd[:, src_map['eyes_sparkle'], :7] = uc['data'][:, usa_map['eyes_def'], :7]
             nd[:, src_map['eyes_sparkle'], 7:10] = 1.0
             nd[:, src_map['mouth_def'], 7:10] = 0.0
-            nd[:, src_map['mouth_grin'], :7] = uc['data'][:, usa_map['mouth_pout'], :7]
             nd[:, src_map['mouth_grin'], 7:10] = 1.0
             out_clips.append({
                 'name': 'dance', 'count': cnt, 'loop': uc['loop'],
                 'seconds': uc['seconds'], 'frames': uc['frames'], 'fps': uc['fps'], 'data': nd
             })
 
-    # Retarget limbs, ears, and tail pivots cleanly, then lower upper body onto short cute Sanrio legs!
-    retarget_bone_pivot(bones, invs, out_clips, 'arm.L', (+0.142, -0.012, 0.372), motion_scale=0.70)
-    retarget_bone_pivot(bones, invs, out_clips, 'arm.R', (-0.142, -0.012, 0.372), motion_scale=0.70)
-    retarget_bone_pivot(bones, invs, out_clips, 'ear.L', (+0.168, +0.012, 0.785), motion_scale=0.88)
-    retarget_bone_pivot(bones, invs, out_clips, 'ear.R', (-0.168, +0.012, 0.785), motion_scale=0.88)
-    retarget_bone_pivot(bones, invs, out_clips, 'tail1', (0.000, +0.130, 0.192), motion_scale=0.80)
-    retarget_bone_pivot(bones, invs, out_clips, 'tail2', (+0.068, +0.258, 0.244), motion_scale=0.80)
-    retarget_bone_pivot(bones, invs, out_clips, 'tail3', (+0.136, +0.334, 0.336), motion_scale=0.80)
+    # 12. True Hierarchical FK Retargeting across ALL 36 clips!
+    kuromi_pivots = {
+        'hips':         (0.000, +0.006, 0.194 + DZ),
+        'spine':        (0.000, +0.005, 0.262 + DZ),
+        'chest':        (0.000, +0.003, 0.344 + DZ),
+        'neck':         (0.000,  0.000, 0.415 + DZ),
+        'head':         (0.000, -0.004, 0.515 + DZ),
+        'leg.L':        (+0.063, 0.000, 0.078),
+        'leg.R':        (-0.063, 0.000, 0.078),
+        'arm.L':        (+0.122, -0.008, 0.366 + DZ),
+        'arm.R':        (-0.122, -0.008, 0.366 + DZ),
+        'ear.L':        (+0.155, +0.010, 0.775 + DZ),
+        'ear.R':        (-0.155, +0.010, 0.775 + DZ),
+        'tail1':        (0.000, +0.112, 0.196 + DZ),
+        'tail2':        (+0.054, +0.214, 0.242 + DZ),
+        'tail3':        (+0.116, +0.286, 0.332 + DZ),
+    }
+    kuromi_parents = {
+        'hips': None,
+        'spine': 'hips', 'chest': 'spine', 'neck': 'chest', 'head': 'neck',
+        'leg.L': 'hips', 'leg.R': 'hips',
+        'arm.L': 'chest', 'arm.R': 'chest',
+        'ear.L': 'head', 'ear.R': 'head',
+        'tail1': 'hips', 'tail2': 'tail1', 'tail3': 'tail2',
+    }
+    for b in bones:
+        if b.startswith('eyes_') or b.startswith('mouth_'):
+            kuromi_pivots[b] = kuromi_pivots['head']
+            kuromi_parents[b] = 'head'
 
-    shift_upper_body_down(mb, bones, invs, out_clips, dz=-0.074)
-    add_short_sanrio_legs(mb, leg_mat=M_WHITE)
-    retarget_bone_pivot(bones, invs, out_clips, 'leg.L', (+0.064, 0.000, 0.078), motion_scale=0.46)
-    retarget_bone_pivot(bones, invs, out_clips, 'leg.R', (-0.064, 0.000, 0.078), motion_scale=0.46)
+    kuromi_damping = {
+        'hips': 0.92, 'spine': 0.88, 'chest': 0.88, 'neck': 0.85, 'head': 0.90,
+        'leg.L': 0.68, 'leg.R': 0.68,
+        'arm.L': 0.72, 'arm.R': 0.72,
+        'ear.L': 0.42, 'ear.R': 0.42,
+        'tail1': 0.62, 'tail2': 0.62, 'tail3': 0.65,
+    }
 
-    write_cat3_bin(os.path.join(SCRATCH, 'kuromi3d.bin'), bones, invs, mb, out_clips)
+    new_invs = fk_retarget_all_clips(bones, invs, out_clips, kuromi_pivots, kuromi_parents, kuromi_damping, mb)
+    write_cat3_bin(os.path.join(SCRATCH, 'kuromi3d.bin'), bones, new_invs, mb, out_clips)
 
 
 # ==============================================================================
-# 2. BUILD SLIM SANRIO MY MELODY (mymelody3d.bin)
+# 2. BUILD MY MELODY WITH EMBEDDED PUFF TAIL & FULL FK RETARGETING (mymelody3d.bin)
 # ==============================================================================
 def build_mymelody():
     src_bones, src_invs, src_clips = load_raw_cat3('usagi3d')
@@ -969,26 +1192,26 @@ def build_mymelody():
     eyes_def_i = src_bones.index('eyes_def')
     invs = list(src_invs) + [src_invs[eyes_def_i]]
 
-    M_PINK   = 0     # FixedCoat.Base = #F794B8
-    M_WHITE  = 1     # FixedCoat.Eye  = #FFFCF9
-    M_FLOWER = 5     # #FFFFFF
-    M_INK    = 6     # #372218
-    M_BLUSH  = 7     # #FAC8D0
-    M_MOUTH  = 15    # #F586A7
-    M_YELLOW = 26    # #F7CE68
+    M_PINK   = 0
+    M_WHITE  = 1
+    M_FLOWER = 5
+    M_INK    = 6
+    M_BLUSH  = 7
+    M_MOUTH  = 15
+    M_YELLOW = 26
 
     mb = MeshBuilder(bones)
 
-    # 1. Slim petite Sanrio figure body!
-    add_slim_sanrio_body(mb, body_mat=M_WHITE, leg_arm_mat=M_WHITE)
+    # 1. Slim Sanrio body, dainty socketed arms, and short cute legs
+    add_sanrio_body_and_limbs(mb, body_mat=M_WHITE, leg_arm_mat=M_WHITE)
 
-    # 2. Cute compact fluffy white bunny puff tail tucked onto slim hip back
-    mb.add_ellipsoid((0.0, 0.176, 0.196), (0.060, 0.058, 0.060), M_WHITE,
-                     lambda p, u, v: {'tail1': 0.85, 'hips': 0.15}, nu=24, nv=16, shaded=True, shade_scale=1.1)
+    # 2. DEEPLY EMBEDDED Fluffy White Bunny Puff Tail (50% embedded into lower back Y=+0.130 — ZERO gap!)
+    mb.add_ellipsoid((0.0, 0.126, 0.198 + DZ), (0.062, 0.064, 0.060), M_WHITE,
+                     lambda p, u, v: {'tail1': 0.80, 'hips': 0.20}, nu=26, nv=18, shaded=True, shade_scale=1.1)
 
-    # 3. Trim A-Line Pink Hood Capelet tailored to the slim shoulders & chest (Z = 0.305 .. 0.428)
+    # 3. Trim A-Line Pink Hood Capelet
     nz_c, nu_c = 14, 42
-    zs_c = np.linspace(0.308, 0.428, nz_c)
+    zs_c = np.linspace(0.308 + DZ, 0.428 + DZ, nz_c)
     us_c = np.linspace(0.0, 2.0 * math.pi, nu_c, endpoint=False)
     Pc = np.zeros((nu_c, nz_c, 3), dtype=np.float64)
     Nc = np.zeros((nu_c, nz_c, 3), dtype=np.float64)
@@ -1010,25 +1233,25 @@ def build_mymelody():
 
     # 4. Dainty White Ribbon Bow under Chin
     bow_w = lambda p, u, v: {'chest': 0.55, 'neck': 0.45}
-    mb.add_ellipsoid((0.0, -0.170, 0.394), (0.020, 0.017, 0.019), M_FLOWER, bow_w, nu=18, nv=12, shaded=True)
+    mb.add_ellipsoid((0.0, -0.170, 0.394 + DZ), (0.020, 0.017, 0.019), M_FLOWER, bow_w, nu=18, nv=12, shaded=True)
     for side in (+1.0, -1.0):
-        mb.add_ellipsoid((side * 0.044, -0.164, 0.397), (0.035, 0.017, 0.024), M_FLOWER, bow_w,
+        mb.add_ellipsoid((side * 0.044, -0.164, 0.397 + DZ), (0.035, 0.017, 0.024), M_FLOWER, bow_w,
                          nu=20, nv=14, shaded=True, rot=rot_z(side * -12.0) @ rot_y(side * 10.0))
         tail_r = [
-            (side * 0.014, -0.168, 0.384),
-            (side * 0.028, -0.174, 0.360),
-            (side * 0.038, -0.177, 0.338),
+            (side * 0.014, -0.168, 0.384 + DZ),
+            (side * 0.028, -0.174, 0.360 + DZ),
+            (side * 0.038, -0.177, 0.338 + DZ),
         ]
         mb.add_swept_tube(tail_r, [(0.013, 0.008), (0.016, 0.008), (0.010, 0.006)], M_FLOWER,
                           lambda p, u, s: {'chest': 0.70, 'neck': 0.30}, nu=14, cap_start=True, cap_end=True, shaded=True)
 
     # 5. Compact Sanrio Oval Head + Strawberry-Pink Rolled Bunny Hood
-    HEAD_C = (0.0, -0.005, 0.626)
+    HEAD_C = (0.0, -0.005, 0.626 + DZ)
     HEAD_R_IN = (0.314, 0.270, 0.250)
     HEAD_R_OUT = (0.331, 0.286, 0.266)
 
     def head_w(p, u, v):
-        wn = max(0.0, (0.425 - p[2]) / 0.07) * 0.35
+        wn = max(0.0, ((0.425 + DZ) - p[2]) / 0.07) * 0.35
         return {'head': 1.0 - wn, 'neck': wn}
 
     mb.add_ellipsoid(HEAD_C, HEAD_R_IN, M_WHITE, head_w, nu=48, nv=32, shaded=True, shade_scale=0.75)
@@ -1037,53 +1260,46 @@ def build_mymelody():
         ct, st = math.cos(theta), math.sin(theta)
         x = 0.232 * ct
         if st >= 0.0:
-            z = 0.576 + 0.142 * (st ** 0.86)
+            z = (0.576 + DZ) + 0.142 * (st ** 0.86)
         else:
-            z = 0.576 - 0.122 * ((-st) ** 0.88)
+            z = (0.576 + DZ) - 0.122 * ((-st) ** 0.88)
         return x, z
 
     add_rolled_hood(mb, HEAD_C, HEAD_R_IN, HEAD_R_OUT, mymelody_opening, M_PINK, head_w, n_theta=96, n_rings=34)
 
-    # 6. Sleek, Rounded 2-Segment Pink Bunny-Hood Ears
+    # 6. Sleek Rounded 2-Segment Pink Bunny-Hood Ears deeply socketed into hood
     for side, eb1, eb2 in [(+1.0, 'ear.L', 'ear.L2'), (-1.0, 'ear.R', 'ear.R2')]:
         tip_dx = -0.014 if side < 0 else +0.010
         tip_dy = -0.018 if side < 0 else +0.005
         ear_pts = [
-            (side * 0.118, +0.010, 0.795),
-            (side * 0.128, +0.013, 0.870),
-            (side * 0.136, +0.015, 0.952),
-            (side * 0.140 + tip_dx * 0.4, +0.015 + tip_dy * 0.4, 1.034),
-            (side * 0.138 + tip_dx * 0.8, +0.013 + tip_dy * 0.8, 1.112),
-            (side * 0.132 + tip_dx,       +0.011 + tip_dy,       1.176),
+            (side * 0.114, +0.008, 0.772 + DZ),  # embedded deep inside hood!
+            (side * 0.128, +0.013, 0.868 + DZ),
+            (side * 0.136, +0.015, 0.950 + DZ),
+            (side * 0.140 + tip_dx * 0.4, +0.015 + tip_dy * 0.4, 1.032 + DZ),
+            (side * 0.138 + tip_dx * 0.8, +0.013 + tip_dy * 0.8, 1.110 + DZ),
+            (side * 0.132 + tip_dx,       +0.011 + tip_dy,       1.174 + DZ),
         ]
-        ear_rads = [
-            (0.048, 0.074),
-            (0.050, 0.080),
-            (0.052, 0.085),
-            (0.051, 0.086),
-            (0.046, 0.076),
-            (0.036, 0.052),
-        ]
+        ear_rads = [(0.050, 0.076), (0.050, 0.080), (0.052, 0.085), (0.051, 0.086), (0.046, 0.076), (0.036, 0.052)]
         def ear_w(p, u, s, b1=eb1, b2=eb2):
-            if s < 0.22:
-                wh = (0.22 - s) / 0.22 * 0.65
+            if s < 0.26:
+                wh = (0.26 - s) / 0.26 * 0.70
                 return {'head': wh, b1: 1.0 - wh}
-            elif s < 0.55:
-                t = (s - 0.22) / 0.33
+            elif s < 0.58:
+                t = (s - 0.26) / 0.32
                 return {b1: 1.0 - t * 0.5, b2: t * 0.5}
             else:
-                t = min(1.0, (s - 0.55) / 0.30)
+                t = min(1.0, (s - 0.58) / 0.28)
                 return {b1: (1.0 - t) * 0.5, b2: 0.5 + t * 0.5}
         mb.add_swept_tube(ear_pts, ear_rads, M_PINK, ear_w, nu=28, cap_start=True, cap_end=True, shaded=True, up_hint=(0.0, 1.0, 0.0))
 
-    # 7. White 4-Petal Flower with Buttercup-Yellow Center on Left Ear Base
-    fl_cx, fl_cz = +0.180, 0.794
+    # 7. White 4-Petal Flower on Left Ear Base
+    fl_cx, fl_cz = +0.180, 0.794 + DZ
     fl_p, fl_n = head_surface_point(fl_cx, fl_cz, HEAD_C, HEAD_R_OUT, lift=0.019)
     fl_up = np.array([0.0, 0.0, 1.0])
     fl_t1 = np.cross(fl_up, fl_n); fl_t1 /= np.linalg.norm(fl_t1)
     fl_t2 = np.cross(fl_n, fl_t1); fl_t2 /= np.linalg.norm(fl_t2)
     fl_R = np.column_stack([fl_t1, fl_t2, fl_n])
-    fl_w = lambda p, u, v: {'head': 0.72, 'ear.L': 0.28}
+    fl_w = lambda p, u, v: {'head': 0.80, 'ear.L': 0.20}
 
     for k in range(4):
         ang = math.radians(42.0 + k * 90.0)
@@ -1092,54 +1308,42 @@ def build_mymelody():
         mb.add_ellipsoid(fl_p + off, (0.038, 0.031, 0.017), M_FLOWER, fl_w, nu=20, nv=14, shaded=True, rot=pet_R)
     mb.add_ellipsoid(fl_p + fl_n * 0.011, (0.027, 0.027, 0.019), M_YELLOW, fl_w, nu=20, nv=14, shaded=True, rot=fl_R)
 
-    # 8. Soft Blush + Buttercup-Yellow Oval Nose
+    # 8. Blush + Buttercup-Yellow Oval Nose
     for side in (+1.0, -1.0):
-        add_face_disc(mb, side * 0.178, 0.544, 0.030, 0.016, M_BLUSH, 'head', HEAD_C, HEAD_R_IN, lift=0.005, nu=20, nr=3, shaded=False)
-    add_face_disc(mb, 0.0, 0.562, 0.021, 0.014, M_YELLOW, 'eyes_nose', HEAD_C, HEAD_R_IN, lift=0.0085, nu=22, nr=4, shaded=False)
+        add_face_disc(mb, side * 0.178, 0.544 + DZ, 0.030, 0.016, M_BLUSH, 'head', HEAD_C, HEAD_R_IN, lift=0.005, nu=20, nr=3, shaded=False)
+    add_face_disc(mb, 0.0, 0.562 + DZ, 0.021, 0.014, M_YELLOW, 'eyes_nose', HEAD_C, HEAD_R_IN, lift=0.0085, nu=22, nr=4, shaded=False)
 
-    # 9. My Melody's 4 Sweet Sanrio Eye Expressions
+    # 9. My Melody's 4 Eye Expressions
     for side in (+1.0, -1.0):
-        add_face_disc(mb, side * 0.124, 0.586, 0.023, 0.038, M_INK, 'eyes_def', HEAD_C, HEAD_R_IN, lift=0.0065, nu=26, nr=4, shaded=False)
-        add_face_disc(mb, side * 0.118, 0.598, 0.0066, 0.0080, M_FLOWER, 'eyes_def', HEAD_C, HEAD_R_IN, lift=0.0092, nu=14, nr=2, shaded=False)
+        add_face_disc(mb, side * 0.124, 0.586 + DZ, 0.023, 0.038, M_INK, 'eyes_def', HEAD_C, HEAD_R_IN, lift=0.0065, nu=26, nr=4, shaded=False)
+        add_face_disc(mb, side * 0.118, 0.598 + DZ, 0.0066, 0.0080, M_FLOWER, 'eyes_def', HEAD_C, HEAD_R_IN, lift=0.0092, nu=14, nr=2, shaded=False)
 
     for side in (+1.0, -1.0):
-        arc = [
-            (side * 0.098, 0.579),
-            (side * 0.111, 0.595),
-            (side * 0.125, 0.600),
-            (side * 0.139, 0.594),
-            (side * 0.151, 0.579),
-        ]
+        arc = [(side * 0.098, 0.579 + DZ), (side * 0.111, 0.595 + DZ), (side * 0.125, 0.600 + DZ), (side * 0.139, 0.594 + DZ), (side * 0.151, 0.579 + DZ)]
         add_face_stroke(mb, arc, [0.0044, 0.0058, 0.0062, 0.0058, 0.0044], M_INK, 'eyes_blank', HEAD_C, HEAD_R_IN, lift=0.0085, nu=10, shaded=False)
 
     for side in (+1.0, -1.0):
-        add_face_disc(mb, side * 0.124, 0.586, 0.025, 0.039, M_INK, 'eyes_teary', HEAD_C, HEAD_R_IN, lift=0.0065, nu=26, nr=4, shaded=False)
-        add_face_disc(mb, side * 0.117, 0.598, 0.0088, 0.0105, M_FLOWER, 'eyes_teary', HEAD_C, HEAD_R_IN, lift=0.0095, nu=14, nr=2, shaded=False)
-        add_face_disc(mb, side * 0.131, 0.560, 0.0078, 0.0060, M_FLOWER, 'eyes_teary', HEAD_C, HEAD_R_IN, lift=0.0095, nu=14, nr=2, shaded=False)
+        add_face_disc(mb, side * 0.124, 0.586 + DZ, 0.025, 0.039, M_INK, 'eyes_teary', HEAD_C, HEAD_R_IN, lift=0.0065, nu=26, nr=4, shaded=False)
+        add_face_disc(mb, side * 0.117, 0.598 + DZ, 0.0088, 0.0105, M_FLOWER, 'eyes_teary', HEAD_C, HEAD_R_IN, lift=0.0095, nu=14, nr=2, shaded=False)
+        add_face_disc(mb, side * 0.131, 0.560 + DZ, 0.0078, 0.0060, M_FLOWER, 'eyes_teary', HEAD_C, HEAD_R_IN, lift=0.0095, nu=14, nr=2, shaded=False)
 
     for side in (+1.0, -1.0):
-        arc = [
-            (side * 0.098, 0.590),
-            (side * 0.111, 0.578),
-            (side * 0.125, 0.575),
-            (side * 0.139, 0.579),
-            (side * 0.151, 0.591),
-        ]
+        arc = [(side * 0.098, 0.590 + DZ), (side * 0.111, 0.578 + DZ), (side * 0.125, 0.575 + DZ), (side * 0.139, 0.579 + DZ), (side * 0.151, 0.591 + DZ)]
         add_face_stroke(mb, arc, [0.0042, 0.0056, 0.0060, 0.0056, 0.0042], M_INK, 'eyes_shut', HEAD_C, HEAD_R_IN, lift=0.0085, nu=10, shaded=False)
 
-    # 10. My Melody's 3 Sweet Mouth Expressions
-    smile = [(-0.023, 0.522), (-0.011, 0.515), (0.0, 0.513), (+0.011, 0.515), (+0.023, 0.522)]
+    # 10. My Melody's 3 Mouth Expressions
+    smile = [(-0.023, 0.522 + DZ), (-0.011, 0.515 + DZ), (0.0, 0.513 + DZ), (+0.011, 0.515 + DZ), (+0.023, 0.522 + DZ)]
     add_face_stroke(mb, smile, [0.0038, 0.0046, 0.0048, 0.0046, 0.0038], M_INK, 'mouth_pout', HEAD_C, HEAD_R_IN, lift=0.0085, nu=9, shaded=False)
 
-    add_face_disc(mb, 0.0, 0.517, 0.028, 0.019, M_INK, 'mouth_yaha', HEAD_C, HEAD_R_IN, lift=0.0062, nu=22, nr=4, shaded=False,
+    add_face_disc(mb, 0.0, 0.517 + DZ, 0.028, 0.019, M_INK, 'mouth_yaha', HEAD_C, HEAD_R_IN, lift=0.0062, nu=22, nr=4, shaded=False,
                   upper_cut=lambda lx, lz: 0.006)
-    add_face_disc(mb, 0.0, 0.514, 0.022, 0.014, M_MOUTH, 'mouth_yaha', HEAD_C, HEAD_R_IN, lift=0.0076, nu=20, nr=3, shaded=False,
+    add_face_disc(mb, 0.0, 0.514 + DZ, 0.022, 0.014, M_MOUTH, 'mouth_yaha', HEAD_C, HEAD_R_IN, lift=0.0076, nu=20, nr=3, shaded=False,
                   upper_cut=lambda lx, lz: 0.0035)
 
-    w_smile = [(-0.026, 0.522), (-0.013, 0.514), (0.0, 0.520), (+0.013, 0.514), (+0.026, 0.522)]
+    w_smile = [(-0.026, 0.522 + DZ), (-0.013, 0.514 + DZ), (0.0, 0.520 + DZ), (+0.013, 0.514 + DZ), (+0.026, 0.522 + DZ)]
     add_face_stroke(mb, w_smile, [0.0038, 0.0044, 0.0042, 0.0044, 0.0038], M_INK, 'mouth_blep', HEAD_C, HEAD_R_IN, lift=0.0085, nu=9, shaded=False)
 
-    # 11. Build 35 Animation Clips & retarget limb/ear/tail pivots cleanly!
+    # 11. Assemble 35 raw clips
     out_clips = []
     for cl in src_clips:
         cnt = cl['count']
@@ -1166,52 +1370,72 @@ def build_mymelody():
                 nd[:, src_map[bname], :] = mc['data'][:, mom_map[bname], :]
             for f in range(cnt):
                 env = math.sin(min(1.0, min(f, cnt - 1 - f) / max(1.0, cnt * 0.18)) * 0.5 * math.pi)
-                wob = 0.018 * math.sin(f * 0.45) * env
                 for ab in ['arm.L', 'arm.R']:
                     ai = src_map[ab]
                     nd[f, ai, :7] = (1.0 - env) * idle_ref[ai, :7] + env * both_cl[mid_both, ai, :7]
-                    nd[f, ai, 2] += 0.042 * env + wob
                     q = nd[f, ai, 3:7]
                     qn = np.linalg.norm(q)
                     if qn > 1e-6:
                         nd[f, ai, 3:7] = q / qn
                     nd[f, ai, 7:10] = 1.0
-                dh = nd[f, src_map['head'], :3] - idle_ref[src_map['head'], :3]
                 for eb in ['ear.L', 'ear.L2', 'ear.R', 'ear.R2']:
-                    nd[f, src_map[eb], :3] = idle_ref[src_map[eb], :3] + dh
-            nd[:, src_map['eyes_nose'], :7] = mc['data'][:, mom_map['eyes_def'], :7]
+                    nd[f, src_map[eb], 3:7] = nd[f, src_map['head'], 3:7]
             nd[:, src_map['eyes_nose'], 7:10] = 1.0
             nd[:, src_map['eyes_def'], 7:10] = 0.0
             nd[:, src_map['mouth_pout'], 7:10] = 0.0
             if mc['name'] == 'please':
-                nd[:, src_map['eyes_blank'], :7] = mc['data'][:, mom_map['eyes_def'], :7]
                 nd[:, src_map['eyes_blank'], 7:10] = 1.0
-                nd[:, src_map['mouth_yaha'], :7] = mc['data'][:, mom_map['mouth_def'], :7]
                 nd[:, src_map['mouth_yaha'], 7:10] = 1.0
             else:
-                nd[:, src_map['eyes_teary'], :7] = mc['data'][:, mom_map['eyes_def'], :7]
                 nd[:, src_map['eyes_teary'], 7:10] = 1.0
-                nd[:, src_map['mouth_blep'], :7] = mc['data'][:, mom_map['mouth_def'], :7]
                 nd[:, src_map['mouth_blep'], 7:10] = 1.0
             out_clips.append({
                 'name': mc['name'], 'count': cnt, 'loop': mc['loop'],
                 'seconds': mc['seconds'], 'frames': mc['frames'], 'fps': mc['fps'], 'data': nd
             })
 
-    retarget_bone_pivot(bones, invs, out_clips, 'arm.L', (+0.142, -0.012, 0.372), motion_scale=0.70)
-    retarget_bone_pivot(bones, invs, out_clips, 'arm.R', (-0.142, -0.012, 0.372), motion_scale=0.70)
-    retarget_bone_pivot(bones, invs, out_clips, 'tail1', (0.000, +0.165, 0.195), motion_scale=0.80)
-    retarget_bone_pivot(bones, invs, out_clips, 'ear.L', (+0.118, +0.012, 0.805), motion_scale=0.90)
-    retarget_bone_pivot(bones, invs, out_clips, 'ear.L2', (+0.138, +0.015, 0.990), motion_scale=0.90)
-    retarget_bone_pivot(bones, invs, out_clips, 'ear.R', (-0.118, +0.012, 0.805), motion_scale=0.90)
-    retarget_bone_pivot(bones, invs, out_clips, 'ear.R2', (-0.138, +0.015, 0.990), motion_scale=0.90)
+    # 12. True Hierarchical FK Retargeting across ALL 35 clips!
+    melody_pivots = {
+        'hips':         (0.000, +0.006, 0.194 + DZ),
+        'spine':        (0.000, +0.005, 0.262 + DZ),
+        'chest':        (0.000, +0.003, 0.344 + DZ),
+        'neck':         (0.000,  0.000, 0.415 + DZ),
+        'head':         (0.000, -0.004, 0.515 + DZ),
+        'leg.L':        (+0.063, 0.000, 0.078),
+        'leg.R':        (-0.063, 0.000, 0.078),
+        'arm.L':        (+0.122, -0.008, 0.366 + DZ),
+        'arm.R':        (-0.122, -0.008, 0.366 + DZ),
+        'ear.L':        (+0.118, +0.010, 0.790 + DZ),
+        'ear.L2':       (+0.138, +0.015, 0.975 + DZ),
+        'ear.R':        (-0.118, +0.010, 0.790 + DZ),
+        'ear.R2':       (-0.138, +0.015, 0.975 + DZ),
+        'tail1':        (0.000, +0.112, 0.198 + DZ),
+    }
+    melody_parents = {
+        'hips': None,
+        'spine': 'hips', 'chest': 'spine', 'neck': 'chest', 'head': 'neck',
+        'leg.L': 'hips', 'leg.R': 'hips',
+        'arm.L': 'chest', 'arm.R': 'chest',
+        'ear.L': 'head', 'ear.L2': 'ear.L',
+        'ear.R': 'head', 'ear.R2': 'ear.R',
+        'tail1': 'hips',
+    }
+    for b in bones:
+        if b.startswith('eyes_') or b.startswith('mouth_'):
+            melody_pivots[b] = melody_pivots['head']
+            melody_parents[b] = 'head'
 
-    shift_upper_body_down(mb, bones, invs, out_clips, dz=-0.074)
-    add_short_sanrio_legs(mb, leg_mat=M_WHITE)
-    retarget_bone_pivot(bones, invs, out_clips, 'leg.L', (+0.064, 0.000, 0.078), motion_scale=0.46)
-    retarget_bone_pivot(bones, invs, out_clips, 'leg.R', (-0.064, 0.000, 0.078), motion_scale=0.46)
+    melody_damping = {
+        'hips': 0.92, 'spine': 0.88, 'chest': 0.88, 'neck': 0.85, 'head': 0.90,
+        'leg.L': 0.68, 'leg.R': 0.68,
+        'arm.L': 0.72, 'arm.R': 0.72,
+        'ear.L': 0.52, 'ear.L2': 0.58,
+        'ear.R': 0.52, 'ear.R2': 0.58,
+        'tail1': 0.50,
+    }
 
-    write_cat3_bin(os.path.join(SCRATCH, 'mymelody3d.bin'), bones, invs, mb, out_clips)
+    new_invs = fk_retarget_all_clips(bones, invs, out_clips, melody_pivots, melody_parents, melody_damping, mb)
+    write_cat3_bin(os.path.join(SCRATCH, 'mymelody3d.bin'), bones, new_invs, mb, out_clips)
 
 
 if __name__ == '__main__':
